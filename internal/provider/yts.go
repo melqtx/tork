@@ -62,10 +62,21 @@ func NewYTS(client *http.Client, base string) *YTS {
 	if client == nil {
 		client = DefaultClient
 	}
-	// configured mirror first, then the built-in fallbacks (deduped)
+	trimmed := strings.TrimRight(strings.TrimSpace(base), "/")
+	isDefault := trimmed == ""
+	for _, m := range ytsMirrors {
+		if trimmed == m {
+			isDefault = true
+			break
+		}
+	}
 	bases := []string{}
 	seen := map[string]bool{}
-	for _, b := range append([]string{strings.TrimRight(base, "/")}, ytsMirrors...) {
+	candidates := []string{trimmed}
+	if isDefault {
+		candidates = append(candidates, ytsMirrors...)
+	}
+	for _, b := range candidates {
 		if b != "" && !seen[b] {
 			seen[b] = true
 			bases = append(bases, b)
@@ -75,10 +86,6 @@ func NewYTS(client *http.Client, base string) *YTS {
 }
 
 func (y *YTS) Name() string { return "yts" }
-
-func (y *YTS) orderedBases() []string {
-	return y.pool.Ordered(y.bases)
-}
 
 type ytsResponse struct {
 	Status string `json:"status"`
