@@ -1,46 +1,11 @@
 package rank
 
 import (
-	"fmt"
-	"regexp"
+	"strconv"
 	"strings"
-)
+	"unicode"
 
-var (
-	// A parenthesized year is content, not decoration - unwrap it before the
-	// bracket stripper runs so "(2010)" survives as bare "2010".
-	reParenYear = regexp.MustCompile(`\(((?:19|20)\d{2})\)`)
-	reBracketed = regexp.MustCompile(`[\[\(\{][^\]\)\}]*[\]\)\}]`)
-	reExtension = regexp.MustCompile(`(?i)\.(mkv|mp4|avi|mov|wmv|flv|m4v|ts|iso|torrent)$`)
-	reSepChars  = regexp.MustCompile(`[._]+`)
-	reMultiWS   = regexp.MustCompile(`\s+`)
-	reNonAlnum  = regexp.MustCompile(`[^a-z0-9 ]+`)
-
-	// Release tags used to distinguish a scene-group suffix from title text.
-	reNoise = regexp.MustCompile(`(?i)\b(` +
-		`aac\d*|ac3|eac3\d*|dd\+|dd\d+|ddpa?\d*|dts|dtshd|truehd\d*|atmos|flac|opus|mp3|[2678]ch|` +
-		`hdr10p(?:lus)?|hdr\d*|dolby|vision|dovi|dv|sdr|10bits?|8bit|hi10p|` +
-		`multi|dual|audio|repack|proper|internal|limited|extended|remastered|` +
-		`unrated|uncut|imax|hybrid|readnfo|dubbed|subbed|subs?|nordic|vf[fq0-9]?|hc|` +
-		`amzn|nf|dsnp|atvp|hmax|itunes|` +
-		`webrip|web-dl|webdl|bluray|blu-ray|bdrip|brrip|bdmv|hdtv|dvdrip|dvd|remux|web|` +
-		`cam|hdcam|camrip|telesync|telecine|hdts|ts|tc|xvid|divx|` +
-		`x264|x265|hevc|avc|h[ .]?26[45]|av1|` +
-		`2160p|1080p|720p|576p|480p|4k|uhd|` +
-		`epub|azw3|mobi` +
-		`)\b`)
-
-	reSeasonEpStrip = regexp.MustCompile(`(?i)\bs\d{1,2}(\s*-\s*s?\d{1,2})?(\s*e\d{1,3})?\b`)
-	reSeasonWStrip  = regexp.MustCompile(`(?i)\bseasons?[ ._]*\d{1,2}\b`)
-	reGroupSuffix   = regexp.MustCompile(`(?i)-[a-z0-9]+$`)
-
-	reYearTok = regexp.MustCompile(`\b(19|20)\d{2}\b`)
-	// reGroupTag captures the trailing -GROUP of a scene release name.
-	reGroupTag = regexp.MustCompile(`-([A-Za-z0-9]{2,15})\s*$`)
-	// Only unambiguous release metadata can end a content title. Ordinary
-	// words such as Web, Cam, Multi and Complete also occur in real titles.
-	reReleaseBoundary = regexp.MustCompile(`(?i)\b(?:2160p|1080[pi]|720p|576p|480p|4k|uhd|web[ ._-]?dl|web-?rip|blu-?ray|bdrip|brrip|bdmv|hdtv|dvdrip|remux|hdcam|camrip|telesync|telecine|hdts|xvid|divx|x26[45]|hevc|avc|h[ .]?26[45]|av1)\b`)
-	reBareSource      = regexp.MustCompile(`(?i)\b(?:web|cam|ts|tc|dvd)\b`)
+	"golang.org/x/text/unicode/norm"
 )
 
 // Normalize reduces a release name to a bare content title for grouping:
@@ -49,41 +14,13 @@ var (
 //	-> "sousou no frieren 28"
 func Normalize(title string) string {
 	content, year := SplitTitle(title)
-	return strings.TrimSpace(content + " " + year)
-}
-
-// sourceMetadata requires context for ambiguous source words. In particular,
-// "Web of Shadows" and "Cam 2018" are content, not WEB-DL/CAM releases.
-func sourceMetadata(s string, loc []int) bool {
-	before, after := s[:loc[0]], strings.TrimSpace(s[loc[1]:])
-	if strings.TrimSpace(before) == "" {
-		return false
+	if year == "" {
+		return content
 	}
-	locAfter := reReleaseBoundary.FindStringIndex(after)
-	return reReleaseBoundary.MatchString(before) || reYearTok.MatchString(before) ||
-		(locAfter != nil && locAfter[0] == 0)
-}
-
-func releaseBoundary(s string) int {
-	cut := len(s)
-	for _, re := range []*regexp.Regexp{reReleaseBoundary, reSeasonEpStrip, reSeasonWStrip} {
-		if loc := re.FindStringIndex(s); loc != nil && loc[0] < cut {
-			cut = loc[0]
-		}
+	if content == "" {
+		return year
 	}
-	for _, loc := range reBareSource.FindAllStringIndex(s, -1) {
-		if loc[0] < cut && sourceMetadata(s, loc) {
-			cut = loc[0]
-		}
-	}
-	return cut
-}
-
-func cleanContent(s string) string {
-	s = reBracketed.ReplaceAllString(s, " ")
-	s = strings.ToLower(s)
-	s = reNonAlnum.ReplaceAllString(s, " ")
-	return strings.TrimSpace(reMultiWS.ReplaceAllString(s, " "))
+	return content + " " + year
 }
 
 // SplitTitle cuts a release name into its content title and release year.
@@ -94,26 +31,97 @@ func cleanContent(s string) string {
 // release year ("1917 2019 1080p" -> "1917", 2019): among year tokens seen
 // before the first tech token, the last one wins.
 func SplitTitle(title string) (content, year string) {
-	s := reExtension.ReplaceAllString(title, "")
-	if ReleaseGroup(title) != "" {
-		s = reGroupSuffix.ReplaceAllString(strings.TrimSpace(s), "")
+	s := stripExtension(title)
+	if s == "" {
+		return "", ""
 	}
-	s = reParenYear.ReplaceAllString(s, " $1 ")
-	s = reSepChars.ReplaceAllString(s, " ")
 
-	techCut := releaseBoundary(s)
-	cut := techCut
-	for _, loc := range reYearTok.FindAllStringIndex(s, -1) {
-		switch {
-		case loc[0] == 0:
-			// a year the title starts with is content, never the release year
-		case loc[0] <= techCut:
-			year = s[loc[0]:loc[1]]
-			cut = loc[0]
-		case year == "":
-			year = s[loc[0]:loc[1]] // year buried past the tech tokens (bracketed metadata)
+	var tokBuf [64]rawToken
+	toks := scanTokens(s, tokBuf[:0])
+	if len(toks) == 0 {
+		return "", ""
+	}
+
+	// Single scan: detect unambiguous release boundary (for ReleaseGroup & techCut),
+	// season/episode boundary, contextual bare source boundary, and year tokens.
+	hasUnambigBoundary := false
+	seenMetaBefore := false
+	techCut := len(s)
+
+	for i := 0; i < len(toks); i++ {
+		tok := s[toks[i].start:toks[i].end]
+
+		if ok, consumed := matchUnambiguousBoundary(s, toks, i); ok {
+			hasUnambigBoundary = true
+			seenMetaBefore = true
+			if toks[i].start < techCut {
+				techCut = toks[i].start
+			}
+			i += consumed - 1
+			continue
+		}
+
+		if sm, ok := matchSeasonEp(s, toks, i); ok {
+			if toks[i].start < techCut {
+				techCut = toks[i].start
+			}
+			i += sm.consumed - 1
+			continue
+		}
+
+		if _, ok := isBareSourceToken(tok); ok {
+			if i > 0 {
+				isMeta := seenMetaBefore
+				if !isMeta && i+1 < len(toks) {
+					if okNext, _ := matchUnambiguousBoundary(s, toks, i+1); okNext {
+						isMeta = true
+					}
+				}
+				if isMeta && toks[i].start < techCut {
+					techCut = toks[i].start
+				}
+			}
+			continue
+		}
+
+		if isYearToken(tok) {
+			seenMetaBefore = true
 		}
 	}
+
+	// Strip trailing scene -GROUP when the title has release metadata, matching
+	// ReleaseGroup's behavior without re-scanning.
+	if _, dashIdx := trailingSceneGroup(s, hasUnambigBoundary); dashIdx > 0 {
+		s = strings.TrimRight(s[:dashIdx], " \t")
+		if techCut > len(s) {
+			techCut = len(s)
+		}
+		for len(toks) > 0 && toks[len(toks)-1].start >= len(s) {
+			toks = toks[:len(toks)-1]
+		}
+	}
+
+	// Find release year: among year tokens before techCut (excluding a leading
+	// year at byte 0), the last one wins; otherwise take the first year after
+	// techCut (e.g. inside bracketed metadata).
+	cut := techCut
+	for i := 0; i < len(toks); i++ {
+		tok := s[toks[i].start:toks[i].end]
+		if !isYearToken(tok) {
+			continue
+		}
+		pos := toks[i].start
+		switch {
+		case pos == 0:
+			// a year the title starts with is content, never the release year
+		case pos <= techCut:
+			year = tok
+			cut = pos
+		case year == "":
+			year = tok
+		}
+	}
+
 	content = cleanContent(s[:cut])
 	if content == "" {
 		content = cleanContent(s) // a title can itself begin with a technical-looking word
@@ -121,22 +129,215 @@ func SplitTitle(title string) (content, year string) {
 	return content, year
 }
 
-// ReleaseGroup extracts the trailing -GROUP tag from a scene release name, or
-// "" when the name does not look like a scene release (so a hyphenated plain
-// title never loses its last word).
+// cleanContent strips complete bracketed blocks (unwrapping parenthesized years),
+// folds Unicode diacritics via NFKD, normalizes apostrophes and "&" -> "and",
+// lowercases ASCII, and collapses whitespace in a single pass.
+func cleanContent(s string) string {
+	if s == "" {
+		return ""
+	}
+	// Fast check for non-ASCII or brackets.
+	hasNonASCII := false
+	hasBrackets := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			hasNonASCII = true
+		} else if c == '[' || c == '(' || c == '{' {
+			hasBrackets = true
+		}
+	}
+
+	// Strip complete bracketed segments (preserving parenthesized years like "(2010)").
+	if hasBrackets {
+		s = stripCompleteBrackets(s)
+		if s == "" {
+			return ""
+		}
+	}
+
+	if !hasNonASCII {
+		return cleanASCIIContent(s)
+	}
+	return cleanUnicodeContent(s)
+}
+
+// stripCompleteBrackets removes complete [...], (...), {...} blocks, unwrapping
+// parenthesized 4-digit years "(2010)" -> " 2010 ". Unclosed opening brackets
+// are left alone so cleanASCII/UnicodeContent turns them into spaces.
+func stripCompleteBrackets(s string) string {
+	var stack [128]byte
+	var out []byte
+	if len(s) <= len(stack) {
+		out = stack[:0]
+	} else {
+		out = make([]byte, 0, len(s))
+	}
+
+	n := len(s)
+	i := 0
+	for i < n {
+		c := s[i]
+		if c == '[' || c == '(' || c == '{' {
+			// Match reBracketed: [\[\(\{][^\]\)\}]*[\]\)\}]
+			closePos := -1
+			for j := i + 1; j < n; j++ {
+				cj := s[j]
+				if cj == ']' || cj == ')' || cj == '}' {
+					closePos = j
+					break
+				}
+			}
+			if closePos != -1 {
+				// Unwrap parenthesized 4-digit year: "(2010)" -> " 2010 "
+				if c == '(' && s[closePos] == ')' && closePos-i-1 == 4 && isYearToken(s[i+1:closePos]) {
+					out = append(out, ' ')
+					out = append(out, s[i+1:closePos]...)
+					out = append(out, ' ')
+				} else {
+					out = append(out, ' ')
+				}
+				i = closePos + 1
+				continue
+			}
+		}
+		out = append(out, c)
+		i++
+	}
+	return string(out)
+}
+
+func cleanASCIIContent(s string) string {
+	var stack [128]byte
+	var out []byte
+	if len(s)+16 <= len(stack) {
+		out = stack[:0]
+	} else {
+		out = make([]byte, 0, len(s)+16)
+	}
+
+	needSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+			if needSpace && len(out) > 0 {
+				out = append(out, ' ')
+			}
+			needSpace = false
+			out = append(out, c)
+		case c >= 'A' && c <= 'Z':
+			if needSpace && len(out) > 0 {
+				out = append(out, ' ')
+			}
+			needSpace = false
+			out = append(out, c+32)
+		case c == '\'':
+			// Apostrophe normalization: "Schindler's" == "Schindlers"
+		case c == '&':
+			if len(out) > 0 {
+				out = append(out, ' ')
+			}
+			out = append(out, 'a', 'n', 'd')
+			needSpace = true
+		default:
+			if len(out) > 0 {
+				needSpace = true
+			}
+		}
+	}
+	return string(out)
+}
+
+func cleanUnicodeContent(s string) string {
+	// Pre-fold Latin letters/apostrophes that NFKD does not decompose to ASCII,
+	// then decompose remaining diacritics via NFKD.
+	var pre strings.Builder
+	pre.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '\u2019', '\u2018', '\u02BC', '`', '\'':
+			// Drop ASCII & typographic apostrophes ("Schindler’s" == "Schindlers").
+			continue
+		case 'ø', 'Ø':
+			pre.WriteByte('o')
+		case 'ł', 'Ł':
+			pre.WriteByte('l')
+		case 'ß':
+			pre.WriteString("ss")
+		case 'æ', 'Æ':
+			pre.WriteString("ae")
+		case 'œ', 'Œ':
+			pre.WriteString("oe")
+		case 'đ', 'Đ', 'ð', 'Ð':
+			pre.WriteByte('d')
+		case 'þ', 'Þ':
+			pre.WriteString("th")
+		default:
+			pre.WriteRune(r)
+		}
+	}
+
+	decomposed := norm.NFKD.String(pre.String())
+	var out strings.Builder
+	out.Grow(len(decomposed))
+	needSpace := false
+
+	for _, r := range decomposed {
+		if unicode.Is(unicode.Mn, r) {
+			// Skip combining diacritical marks (e.g. é -> e + U+0301 -> e).
+			continue
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			if needSpace && out.Len() > 0 {
+				out.WriteByte(' ')
+			}
+			needSpace = false
+			out.WriteByte(byte(r))
+		case r >= 'A' && r <= 'Z':
+			if needSpace && out.Len() > 0 {
+				out.WriteByte(' ')
+			}
+			needSpace = false
+			out.WriteByte(byte(r + 32))
+		case r == '&':
+			if out.Len() > 0 {
+				out.WriteByte(' ')
+			}
+			out.WriteString("and")
+			needSpace = true
+		default:
+			if out.Len() > 0 {
+				needSpace = true
+			}
+		}
+	}
+	return out.String()
+}
+
+// ReleaseGroup extracts the release group from a release name: either a leading
+// anime bracketed group ("[SubsPlease]", "[Erai-raws]") or the trailing -GROUP
+// tag of a scene release name. Returns "" when the name does not look like a
+// release (so a hyphenated plain title never loses its last word).
 func ReleaseGroup(title string) string {
-	s := reExtension.ReplaceAllString(strings.TrimSpace(title), "")
-	if !reReleaseBoundary.MatchString(s) {
+	s := stripExtension(title)
+	if s == "" {
 		return ""
 	}
-	m := reGroupTag.FindStringSubmatch(s)
-	if m == nil {
-		return ""
+	if g := leadingBracketGroup(s); g != "" {
+		return g
 	}
-	g := m[1]
-	if reNoise.MatchString(g) || reYearTok.MatchString(g) {
-		return "" // "-AAC" / "-2026" is tech decoration, not a group
+	var tokBuf [64]rawToken
+	toks := scanTokens(s, tokBuf[:0])
+	hasBoundary := false
+	for i := 0; i < len(toks); i++ {
+		if ok, _ := matchUnambiguousBoundary(s, toks, i); ok {
+			hasBoundary = true
+			break
+		}
 	}
+	g, _ := trailingSceneGroup(s, hasBoundary)
 	return g
 }
 
@@ -144,26 +345,80 @@ func ReleaseGroup(title string) string {
 // content title + year + resolution + season/episode marker.
 func GroupKey(title string, t Tags) string {
 	content, year := SplitTitle(title)
-	return content + "|" + year + "|" + t.Resolution.String() + "|" + seasonMarker(t)
+	res := t.Resolution.String()
+	sm := seasonMarker(t)
+	var b strings.Builder
+	b.Grow(len(content) + len(year) + len(res) + len(sm) + 3)
+	b.WriteString(content)
+	b.WriteByte('|')
+	b.WriteString(year)
+	b.WriteByte('|')
+	b.WriteString(res)
+	b.WriteByte('|')
+	b.WriteString(sm)
+	return b.String()
 }
 
 func seasonMarker(t Tags) string {
 	switch {
 	case t.SeasonEnd > 0:
-		return fmt.Sprintf("s%02d-s%02d", t.Season, t.SeasonEnd)
+		return formatSeasonRange(t.Season, t.SeasonEnd)
 	case t.Season > 0 && t.Episode > 0:
-		return fmt.Sprintf("s%02de%02d", t.Season, t.Episode)
+		return formatSeasonEp(t.Season, t.Episode)
 	case t.Season > 0:
-		return fmt.Sprintf("s%02d", t.Season)
+		return formatSeason(t.Season)
 	}
 	return ""
+}
+
+func appendTwoDigits(buf []byte, n int) []byte {
+	if n >= 0 && n < 10 {
+		return append(buf, '0', byte('0'+n))
+	}
+	if n >= 10 && n < 100 {
+		return append(buf, byte('0'+n/10), byte('0'+n%10))
+	}
+	return strconv.AppendInt(buf, int64(n), 10)
+}
+
+func formatSeason(s int) string {
+	var buf [8]byte
+	b := append(buf[:0], 's')
+	b = appendTwoDigits(b, s)
+	return string(b)
+}
+
+func formatSeasonEp(s, e int) string {
+	var buf [12]byte
+	b := append(buf[:0], 's')
+	b = appendTwoDigits(b, s)
+	b = append(b, 'e')
+	b = appendTwoDigits(b, e)
+	return string(b)
+}
+
+func formatSeasonRange(s1, s2 int) string {
+	var buf [12]byte
+	b := append(buf[:0], 's')
+	b = appendTwoDigits(b, s1)
+	b = append(b, '-', 's')
+	b = appendTwoDigits(b, s2)
+	return string(b)
 }
 
 // ContentKey groups by title + year + season only (resolution-agnostic), used
 // by autopilot to choose the best quality of the same content.
 func ContentKey(title string, t Tags) string {
 	content, year := SplitTitle(title)
-	return content + "|" + year + "|" + seasonMarker(t)
+	sm := seasonMarker(t)
+	var b strings.Builder
+	b.Grow(len(content) + len(year) + len(sm) + 2)
+	b.WriteString(content)
+	b.WriteByte('|')
+	b.WriteString(year)
+	b.WriteByte('|')
+	b.WriteString(sm)
+	return b.String()
 }
 
 // GroupLabel is a human-readable heading for a group: content title with the

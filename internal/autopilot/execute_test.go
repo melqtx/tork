@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/melqtx/tork/internal/aggregator"
 	"github.com/melqtx/tork/internal/config"
@@ -89,5 +90,62 @@ func TestExecuteCancelledPlanNeverTouchesEngine(t *testing.T) {
 	}
 	if plan.Outcome != "cancelled" || plan.Queued != 0 || len(st.Entries) != 0 {
 		t.Fatalf("cancelled plan = %+v, state = %+v", plan, st)
+	}
+}
+
+type namedPlanProvider struct {
+	name   string
+	result provider.Result
+	hang   bool
+}
+
+func (p namedPlanProvider) Name() string { return p.name }
+
+func (p namedPlanProvider) Search(ctx context.Context, _ string, out chan<- provider.Result) error {
+	if p.hang {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	select {
+	case out <- p.result:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestGatherQuorumStragglerCutoff(t *testing.T) {
+	orig := stragglerCutoff
+	stragglerCutoff = 50 * time.Millisecond
+	defer func() { stragglerCutoff = orig }()
+
+	p1 := namedPlanProvider{name: "fast1", result: provider.Result{
+		Title: "Dune 2021 1080p BluRay", Provider: "fast1", Seeders: 100,
+		Magnet: hashMagnet("1111111111111111111111111111111111111111"),
+	}}
+	p2 := namedPlanProvider{name: "fast2", result: provider.Result{
+		Title: "Dune 2021 2160p WEB-DL", Provider: "fast2", Seeders: 200,
+		Magnet: hashMagnet("2222222222222222222222222222222222222222"),
+	}}
+	pSlow := namedPlanProvider{name: "dead-slow", hang: true}
+
+	var out bytes.Buffer
+	d := Deps{
+		Agg: aggregator.New([]provider.Provider{p1, p2, pSlow}, 10*time.Second, 0),
+		Out: &out,
+	}
+
+	start := time.Now()
+	got := d.gather(context.Background(), "dune 2021")
+	elapsed := time.Since(start)
+
+	if len(got) != 2 {
+		t.Fatalf("expected 2 results from fast providers, got %d", len(got))
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("gather stalled on straggler for %v (expected cutoff near 50ms)", elapsed)
+	}
+	if !strings.Contains(out.String(), "quorum") {
+		t.Errorf("expected quorum cutoff notice in output:\n%s", out.String())
 	}
 }

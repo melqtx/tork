@@ -78,13 +78,22 @@ type Options struct {
 	Confirm            func(Plan) bool
 }
 
+// stragglerCutoff caps how long gather waits for remaining slow providers once
+// a quorum of providers has already succeeded with results. Var (not const) so
+// tests can exercise the cutoff quickly.
+var stragglerCutoff = 1500 * time.Millisecond
+
 // Execute parses a request, searches all providers, prints an explainable
 // plan, optionally asks the caller to confirm it, and queues the approved
 // picks. Every decision is appended to the local autopilot history.
 func (d Deps) Execute(ctx context.Context, raw string, opts Options) (Plan, error) {
 	in := ParseIntent(raw)
 	in.MinSeeders = d.Cfg.Autopilot.MinSeeders
-	in.Max = d.Cfg.Autopilot.MaxDownloads
+	if in.AllSeasons || (in.Season > 0 && in.Episode == 0) || in.Plural {
+		in.Max = d.Cfg.Autopilot.MaxDownloads
+	} else {
+		in.Max = 1
+	}
 	if d.Cfg.Autopilot.MaxSizeGB > 0 && in.MaxSizeBytes == 0 {
 		if d.Cfg.Autopilot.MaxSizeGB >= 1<<33 {
 			return Plan{}, fmt.Errorf("autopilot.max_size_gb is too large")
@@ -210,9 +219,30 @@ func (d Deps) record(raw string, in Intent, plan Plan) {
 }
 
 // gather runs the aggregator to completion, printing per-provider status.
+// Once >=2 providers succeed with results (or >=50% of providers finish with
+// results), remaining stragglers are capped at stragglerCutoff so dead
+// providers never stall autopilot.
 func (d Deps) gather(ctx context.Context, query string) []provider.Result {
-	results, status := d.Agg.Search(ctx, query)
-	var out []provider.Result
+	searchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	totalProviders := len(d.Agg.Providers())
+	results, status := d.Agg.Search(searchCtx, query)
+
+	var (
+		out                  []provider.Result
+		succeededWithResults int
+		finished             int
+		cutoffTimer          *time.Timer
+		cutoffC              <-chan time.Time
+		cutoffTriggered      bool
+	)
+	defer func() {
+		if cutoffTimer != nil {
+			cutoffTimer.Stop()
+		}
+	}()
+
 	for results != nil || status != nil {
 		select {
 		case r, ok := <-results:
@@ -228,15 +258,34 @@ func (d Deps) gather(ctx context.Context, query string) []provider.Result {
 			}
 			switch ev.State {
 			case aggregator.StateDone:
+				finished++
 				if ev.Count > 0 {
+					succeededWithResults++
 					fmt.Fprintf(d.Out, "  %-10s ✓ %d\n", ev.Provider, ev.Count)
 				} else {
 					fmt.Fprintf(d.Out, "  %-10s · no matches\n", ev.Provider)
 				}
 			case aggregator.StateFailed:
+				finished++
 				fmt.Fprintf(d.Out, "  %-10s ✗ %s\n", ev.Provider, ShortReason(ev.Err))
 			}
+			quorum := succeededWithResults >= 2 || (totalProviders > 1 && succeededWithResults*2 >= totalProviders)
+			if quorum && cutoffTimer == nil && finished < totalProviders {
+				cutoffTimer = time.NewTimer(stragglerCutoff)
+				cutoffC = cutoffTimer.C
+			}
+			if finished >= totalProviders && cutoffTimer != nil {
+				cutoffTimer.Stop()
+				cutoffC = nil
+			}
+		case <-cutoffC:
+			cutoffC = nil
+			cutoffTriggered = true
+			cancel()
 		}
+	}
+	if cutoffTriggered {
+		fmt.Fprintf(d.Out, "  %-10s · cut off slow stragglers after %s\n", "quorum", stragglerCutoff)
 	}
 	// Collapse listings of the same torrent from different indexes before
 	// anything is ranked or capped, so a release carried by four providers

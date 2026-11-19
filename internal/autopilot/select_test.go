@@ -174,3 +174,71 @@ func TestCategoryAllowedMatchesSegmentsNotSubstrings(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectRejectsOffTopicPinnedAndMalware(t *testing.T) {
+	results := []provider.Result{
+		res("Pinned Totally Unrelated Blockbuster 2024 2160p BluRay", 50000, hashMagnet("1111111111111111111111111111111111111111")),
+		{Title: "Dune.2021.1080p.WEB-DL.mp4.exe", Seeders: 9000, SizeBytes: 15 << 20, Magnet: hashMagnet("2222222222222222222222222222222222222222"), Provider: "test"},
+		{Title: "Dune 2021 1080p BluRay x265", Seeders: 40, SizeBytes: 4 << 30, Magnet: hashMagnet("3333333333333333333333333333333333333333"), Provider: "test"},
+	}
+	in := Intent{Query: "dune 2021", WantRes: rank.Res1080, MinSeeders: 1, Max: 10}
+	plan := BuildPlan(results, in, rank.DefaultWeights(), nil)
+	if len(plan.Picks) != 1 || plan.Picks[0].Result.Title != "Dune 2021 1080p BluRay x265" {
+		t.Fatalf("expected only legitimate Dune 2021 pick, got %v", titles(plan.Picks))
+	}
+	if plan.Rejected["title does not match query"] != 1 {
+		t.Errorf("expected 1 off-topic rejection, got %+v", plan.Rejected)
+	}
+	if plan.Rejected["suspicious or fake release"] != 1 {
+		t.Errorf("expected 1 suspicious/fake rejection, got %+v", plan.Rejected)
+	}
+}
+
+func TestSelectSeasonFallbackCollectsAllEpisodes(t *testing.T) {
+	results := []provider.Result{
+		res("Breaking Bad S01E01 1080p WEB-DL", 200, hashMagnet("1111111111111111111111111111111111111111")),
+		res("Breaking Bad S01E01 720p WEB-DL", 80, hashMagnet("1111111111111111111111111111111111111112")),
+		res("Breaking Bad S01E02 1080p WEB-DL", 180, hashMagnet("2222222222222222222222222222222222222222")),
+		res("Breaking Bad S01E03 1080p WEB-DL", 160, hashMagnet("3333333333333333333333333333333333333333")),
+		res("Breaking Bad S01E04 1080p WEB-DL", 140, hashMagnet("4444444444444444444444444444444444444444")),
+		res("Breaking Bad S02E01 1080p WEB-DL", 500, hashMagnet("5555555555555555555555555555555555555555")),
+	}
+	in := Intent{Query: "breaking bad", WantRes: rank.Res1080, Season: 1, MinSeeders: 1, Max: 10}
+	picks := Select(results, in, rank.DefaultWeights(), nil)
+	if len(picks) != 4 {
+		t.Fatalf("season 1 fallback without pack should collect all 4 episodes, got %d: %v", len(picks), titles(picks))
+	}
+	for i, wantEp := range []int{1, 2, 3, 4} {
+		if picks[i].Tags.Season != 1 || picks[i].Tags.Episode != wantEp {
+			t.Errorf("pick[%d] = S%02dE%02d, want S01E%02d", i, picks[i].Tags.Season, picks[i].Tags.Episode, wantEp)
+		}
+	}
+}
+
+func TestSelectSingleTitleDefaultsToOnePick(t *testing.T) {
+	results := []provider.Result{
+		res("Inception 2010 1080p BluRay x265", 400, hashMagnet("1111111111111111111111111111111111111111")),
+		res("Inception Behind The Scenes 2010 1080p WEB-DL", 200, hashMagnet("2222222222222222222222222222222222222222")),
+		res("Inception Special Features 2010 1080p BluRay", 150, hashMagnet("3333333333333333333333333333333333333333")),
+	}
+	// Even with Max: 10 (config default), an exact single-title query stops at 1 download.
+	in := Intent{Query: "inception 2010", MinSeeders: 1, Max: 10}
+	picks := Select(results, in, rank.DefaultWeights(), nil)
+	if len(picks) != 1 || picks[0].Result.Title != "Inception 2010 1080p BluRay x265" {
+		t.Fatalf("single-title query should pick 1 release, got %v", titles(picks))
+	}
+}
+
+func TestSelectSpecificEpisode(t *testing.T) {
+	results := []provider.Result{
+		res("Severance S02E04 1080p WEB-DL", 300, hashMagnet("1111111111111111111111111111111111111111")),
+		res("Severance S02E05 1080p WEB-DL", 250, hashMagnet("2222222222222222222222222222222222222222")),
+		res("Severance S02 Complete 1080p WEB-DL", 500, hashMagnet("3333333333333333333333333333333333333333")),
+	}
+	in := ParseIntent("download severance s02e05 1080p")
+	in.MinSeeders = 1
+	picks := Select(results, in, rank.DefaultWeights(), nil)
+	if len(picks) != 1 || picks[0].Tags.Episode != 5 {
+		t.Fatalf("expected only S02E05, got %v", titles(picks))
+	}
+}
