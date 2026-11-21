@@ -191,6 +191,25 @@ func TestVerifyEgressRejectsMalformedPayload(t *testing.T) {
 	}
 }
 
+func TestRuntimeReusesSharedHTTPTransport(t *testing.T) {
+	runtime, err := New("socks5://127.0.0.1:9050")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := runtime.HTTPClient(25*time.Second, 0)
+	c2 := runtime.HTTPClient(10*time.Second, 0)
+	if c1.Transport != c2.Transport {
+		t.Fatal("HTTPClient created a new Transport instead of reusing shared cached Transport")
+	}
+	tr, ok := c1.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("Transport type = %T, want *http.Transport", c1.Transport)
+	}
+	if !tr.ForceAttemptHTTP2 || tr.TLSHandshakeTimeout != 10*time.Second || tr.IdleConnTimeout != 60*time.Second {
+		t.Fatalf("unexpected transport tuning: h2=%v tls=%v idle=%v", tr.ForceAttemptHTTP2, tr.TLSHandshakeTimeout, tr.IdleConnTimeout)
+	}
+}
+
 // socks5Server is a tiny authenticated SOCKS5 relay for proxy integration
 // tests. It records the exact target before connecting, which lets the tests
 // assert that hostnames, not locally resolved IPs, reach the proxy.

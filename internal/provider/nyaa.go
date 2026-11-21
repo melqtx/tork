@@ -31,6 +31,8 @@ func (n *Nyaa) Name() string { return "nyaa" }
 // Go's decoder matches on the namespace URI, so the struct tags carry it.
 type nyaaItem struct {
 	Title    string `xml:"title"`
+	Link     string `xml:"link"`
+	PubDate  string `xml:"pubDate"`
 	Seeders  string `xml:"https://nyaa.si/xmlns/nyaa seeders"`
 	Leechers string `xml:"https://nyaa.si/xmlns/nyaa leechers"`
 	Size     string `xml:"https://nyaa.si/xmlns/nyaa size"`
@@ -51,7 +53,7 @@ func (n *Nyaa) Search(ctx context.Context, query string, out chan<- Result) erro
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer DrainAndClose(resp.Body)
 
 	var feed nyaaFeed
 	if err := xml.NewDecoder(resp.Body).Decode(&feed); err != nil {
@@ -61,19 +63,30 @@ func (n *Nyaa) Search(ctx context.Context, query string, out chan<- Result) erro
 		return ErrFeedFormat
 	}
 	for _, it := range feed.Channel.Items {
-		if it.InfoHash == "" {
+		hash := NormalizeInfoHashHex(strings.TrimSpace(it.InfoHash))
+		if hash == "" {
 			continue
+		}
+		var torrentURL string
+		if link := strings.TrimSpace(it.Link); strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") {
+			if strings.HasSuffix(strings.ToLower(link), ".torrent") {
+				torrentURL = link
+			}
 		}
 
 		r := Result{
-			Title:     it.Title,
-			Size:      it.Size,
-			SizeBytes: parseHumanSize(it.Size),
-
-			Magnet:   BuildMagnet(it.InfoHash, it.Title, DefaultTrackers),
-			Provider: n.Name(),
-			Category: "Anime",
-			Trusted:  strings.EqualFold(strings.TrimSpace(it.Trusted), "yes"),
+			Title:          it.Title,
+			Size:           it.Size,
+			SizeBytes:      parseHumanSize(it.Size),
+			Magnet:         BuildMagnet(hash, it.Title, DefaultTrackers),
+			InfoHashHex:    hash,
+			CachedTrackers: DefaultTrackers,
+			TrackerCount:   len(DefaultTrackers),
+			TorrentURL:     torrentURL,
+			UploadedAt:     parseUploadTime(it.PubDate),
+			Provider:       n.Name(),
+			Category:       "Anime",
+			Trusted:        strings.EqualFold(strings.TrimSpace(it.Trusted), "yes"),
 		}.WithSwarm(it.Seeders, it.Leechers)
 		if err := emit(ctx, out, r); err != nil {
 			return err

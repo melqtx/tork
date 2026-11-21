@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -31,8 +34,16 @@ type Result struct {
 	SeedersUnknown   bool // missing/invalid source count; distinct from a reported zero
 	LeechersUnknown  bool
 	Observations     []SwarmObservation
-	Magnet           string // empty when only a detail page is known
-	DetailURL        string // set by providers that resolve magnets lazily
+	Magnet           string   // empty when only a detail page is known
+	InfoHashHex      string   // 40-char lowercase hex v1 or 64-char hex v2, populated at parse time
+	CachedTrackers   []string // optional cached tracker list so Trackers() avoids parsing Magnet
+	TrackerCount     int      // fast O(1) count of trackers
+	DetailURL        string   // set by providers that resolve magnets lazily
+	TorrentURL       string   // .torrent enclosure/download URL (Torznab/Prowlarr/Jackett/Nyaa)
+	UploadedAt       time.Time
+	VerifiedSeeders  int
+	VerifiedLeechers int
+	SeedersVerified  bool
 	Provider         string
 	Trusted          bool // provider flagged this as a trusted/verified release
 	CategoryConflict bool
@@ -99,10 +110,16 @@ func isBidiControl(r rune) bool {
 
 // Key identifies a result for deduplication across retries.
 func (r Result) Key() string {
+	if r.InfoHashHex != "" {
+		return r.Provider + "|" + r.InfoHashHex
+	}
 	if r.Magnet != "" {
 		return r.Provider + "|" + r.Magnet
 	}
-	return r.Provider + "|" + r.DetailURL
+	if r.DetailURL != "" {
+		return r.Provider + "|" + r.DetailURL
+	}
+	return r.Provider + "|" + r.TorrentURL
 }
 
 // Provider streams search results onto out. Implementations must respect ctx,
@@ -127,16 +144,186 @@ type MagnetResolver interface {
 	ResolveMagnet(ctx context.Context, r Result) (string, error)
 }
 
-// DefaultClient is shared by all providers: a bounded timeout and a redirect
-// cap so a redirect loop can't hang or spin forever.
+// dnsCache provides a lightweight 5-minute TTL in-process DNS cache for direct
+// (non-proxied) provider dials so repeated searches skip redundant resolver
+// round-trips.
+const dnsCacheTTL = 5 * time.Minute
+
+type dnsCacheEntry struct {
+	ips       []string
+	expiresAt time.Time
+}
+
+type hostDNSCache struct {
+	mu      sync.RWMutex
+	entries map[string]dnsCacheEntry
+	dialer  *net.Dialer
+}
+
+func newHostDNSCache(dialer *net.Dialer) *hostDNSCache {
+	return &hostDNSCache{
+		entries: make(map[string]dnsCacheEntry, 32),
+		dialer:  dialer,
+	}
+}
+
+func (c *hostDNSCache) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || net.ParseIP(host) != nil || strings.EqualFold(host, "localhost") {
+		return c.dialer.DialContext(ctx, network, addr)
+	}
+
+	now := time.Now()
+	c.mu.RLock()
+	entry, ok := c.entries[host]
+	c.mu.RUnlock()
+
+	if ok && now.Before(entry.expiresAt) && len(entry.ips) > 0 {
+		for _, ip := range entry.ips {
+			conn, dialErr := c.dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, dialErr
+			}
+		}
+		// Cached IP failed: invalidate and fall back to fresh resolution.
+		c.mu.Lock()
+		delete(c.entries, host)
+		c.mu.Unlock()
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	addrs, lookupErr := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	cancel()
+	if lookupErr != nil || len(addrs) == 0 {
+		return c.dialer.DialContext(ctx, network, addr)
+	}
+
+	ips := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		ips = append(ips, a.IP.String())
+	}
+	c.mu.Lock()
+	if len(c.entries) >= 256 {
+		for k, v := range c.entries {
+			if !now.Before(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+	}
+	c.entries[host] = dnsCacheEntry{ips: ips, expiresAt: now.Add(dnsCacheTTL)}
+	c.mu.Unlock()
+
+	var lastErr error
+	for _, ip := range ips {
+		conn, dialErr := c.dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+		if ctx.Err() != nil {
+			return nil, dialErr
+		}
+	}
+	return nil, lastErr
+}
+
+var defaultDNSCache = newHostDNSCache(&net.Dialer{
+	Timeout:   2500 * time.Millisecond,
+	KeepAlive: 30 * time.Second,
+})
+
+// DefaultTransport is tuned for fast parallel provider scraping with HTTP/2,
+// connection reuse, tight dial/TLS/header timeouts, and cached DNS lookups.
+var DefaultTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           defaultDNSCache.dialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          128,
+	MaxIdleConnsPerHost:   16,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   3 * time.Second,
+	ResponseHeaderTimeout: 5 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
+}
+
+// DefaultClient is shared by all providers: a tuned shared transport, bounded
+// timeout, and redirect cap so a redirect loop can't hang or spin forever.
 var DefaultClient = &http.Client{
-	Timeout: 25 * time.Second,
+	Transport: DefaultTransport,
+	Timeout:   25 * time.Second,
 	CheckRedirect: func(_ *http.Request, via []*http.Request) error {
 		if len(via) >= 6 {
 			return errors.New("stopped after 6 redirects")
 		}
 		return nil
 	},
+}
+
+// DrainAndClose reads up to 8 KiB of remaining response bytes before closing rc
+// so HTTP/1.1 keep-alive and HTTP/2 connections can be returned to the pool
+// instead of torn down.
+func DrainAndClose(rc io.ReadCloser) {
+	if rc == nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, rc, 8<<10)
+	_ = rc.Close()
+}
+
+// PrewarmConnections warms DNS, TCP, and TLS/HTTP2 sessions for the unique
+// origins in urls in parallel. Errors are ignored; callers typically run this
+// in a background goroutine on startup.
+func PrewarmConnections(ctx context.Context, urls []string, client *http.Client) {
+	if client == nil {
+		client = DefaultClient
+	}
+	origins := make([]string, 0, len(urls))
+	seen := make(map[string]struct{}, len(urls))
+	for _, raw := range urls {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			continue
+		}
+		origin := u.Scheme + "://" + u.Host
+		if _, ok := seen[origin]; ok {
+			continue
+		}
+		seen[origin] = struct{}{}
+		origins = append(origins, origin)
+	}
+	if len(origins) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for _, origin := range origins {
+		wg.Add(1)
+		go func(target string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, target, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("User-Agent", userAgent)
+			resp, err := client.Do(req)
+			if err != nil {
+				return
+			}
+			DrainAndClose(resp.Body)
+		}(origin)
+	}
+	wg.Wait()
 }
 
 // limitedBody wraps a response body so reads stop at maxResponseBytes while
@@ -153,7 +340,7 @@ func capBody(resp *http.Response) {
 const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 // fetch GETs url with browser-like headers and checks the status code.
-// Callers must close the response body on success.
+// Callers must close (preferably via DrainAndClose) the response body on success.
 func fetch(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -166,11 +353,11 @@ func fetch(ctx context.Context, client *http.Client, url string) (*http.Response
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable {
-		resp.Body.Close()
+		DrainAndClose(resp.Body)
 		return nil, fmt.Errorf("%s: %w", url, ErrBlocked)
 	}
 	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
+		DrainAndClose(resp.Body)
 		return nil, fmt.Errorf("%s: unexpected status %d", url, resp.StatusCode)
 	}
 	capBody(resp)

@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	xproxy "golang.org/x/net/proxy"
@@ -26,6 +27,9 @@ type Runtime struct {
 	hasCredentials bool
 	endpoint       string
 	contextDialer  xproxy.ContextDialer
+
+	mu         sync.Mutex
+	transports map[time.Duration]*http.Transport
 }
 
 // EgressCheckURL is the Tor Project endpoint used for an intentional proxy
@@ -113,7 +117,11 @@ func New(raw string) (*Runtime, error) {
 		}
 	}
 
-	dialer, err := xproxy.FromURL(u, &net.Dialer{})
+	baseDialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	dialer, err := xproxy.FromURL(u, baseDialer)
 	if err != nil {
 		return nil, fmt.Errorf("configure SOCKS5 proxy")
 	}
@@ -150,7 +158,10 @@ func (r *Runtime) Endpoint() string {
 // deliberately direct for callers that use it outside proxy mode.
 func (r *Runtime) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if !r.Enabled() {
-		var direct net.Dialer
+		direct := net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
 		return direct.DialContext(ctx, network, addr)
 	}
 	return r.contextDialer.DialContext(ctx, network, addr)
@@ -163,15 +174,52 @@ func (r *Runtime) Dial(ctx context.Context, addr string) (net.Conn, error) {
 
 func (r *Runtime) DialerNetwork() string { return "tcp" }
 
-// HTTPClient returns a fresh client whose transport cannot fall back to
-// HTTP_PROXY, HTTPS_PROXY, or ALL_PROXY. Callers choose their own timeouts.
-func (r *Runtime) HTTPClient(timeout, responseHeaderTimeout time.Duration) *http.Client {
-	transport := &http.Transport{
+// sharedTransport returns a cached *http.Transport for responseHeaderTimeout so
+// repeated HTTPClient and VerifyEgressAt calls reuse TCP/TLS connections and do
+// not leak idle transports.
+func (r *Runtime) sharedTransport(responseHeaderTimeout time.Duration) *http.Transport {
+	if r == nil {
+		return &http.Transport{
+			Proxy:                 nil,
+			DialContext:           r.DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			IdleConnTimeout:       60 * time.Second,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
+			ResponseHeaderTimeout: responseHeaderTimeout,
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.transports == nil {
+		r.transports = make(map[time.Duration]*http.Transport, 2)
+	}
+	if tr, ok := r.transports[responseHeaderTimeout]; ok {
+		return tr
+	}
+	tr := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           r.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
 		ResponseHeaderTimeout: responseHeaderTimeout,
 	}
-	return &http.Client{Timeout: timeout, Transport: transport}
+	r.transports[responseHeaderTimeout] = tr
+	return tr
+}
+
+// HTTPClient returns a client backed by a cached shared transport that cannot
+// fall back to HTTP_PROXY, HTTPS_PROXY, or ALL_PROXY. Callers choose their own
+// timeouts.
+func (r *Runtime) HTTPClient(timeout, responseHeaderTimeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: r.sharedTransport(responseHeaderTimeout),
+	}
 }
 
 // VerifyEgress makes one bounded HTTPS request through this runtime's SOCKS
@@ -201,7 +249,10 @@ func (r *Runtime) VerifyEgressAt(ctx context.Context, endpoint string) (Egress, 
 		}
 		return Egress{}, &EgressError{kind: kind, err: err}
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.CopyN(io.Discard, resp.Body, 8<<10)
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return Egress{}, &EgressError{kind: EgressServiceFailure}
 	}
