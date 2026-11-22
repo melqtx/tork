@@ -3,11 +3,13 @@ package engine
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +17,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -26,7 +30,8 @@ import (
 // the torrents' Snapshot/pause/resume/remove surface, verify published hashes
 // incrementally, and resume partial files with HTTP Range requests.
 
-// directItem tracks one HTTP download. All fields are guarded by Engine.mu.
+// directItem tracks one HTTP download. All fields except done (atomic) are
+// guarded by Engine.mu.
 type directItem struct {
 	url          string
 	name         string // file name under DownloadDir (pre-validated by safeDataPath)
@@ -37,7 +42,7 @@ type directItem struct {
 	dataPath     string
 
 	length       int64 // total bytes; 0 until the server reports it
-	done         int64
+	done         atomic.Int64
 	state        TorrentState
 	note         string             // short human status, e.g. a checksum failure
 	cancel       context.CancelFunc // nil while paused
@@ -46,10 +51,34 @@ type directItem struct {
 	samples      ring
 }
 
+// directCopyBufPool reuses 256 KiB copy buffers across direct HTTP workers,
+// streaming hashers, and verifiers to avoid repeated large allocations.
+var directCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256<<10)
+		return &buf
+	},
+}
+
 // directClient has no overall timeout - an ISO download runs for minutes to
-// hours - but bounds redirects and the wait for response headers.
+// hours - but forces HTTP/1.1 multi-TCP for parallel range workers, pools up
+// to 32 idle connections per host, and bounds redirects and header waits.
 var directClient = &http.Client{
-	Transport: &http.Transport{ResponseHeaderTimeout: 30 * time.Second},
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		ReadBufferSize:        256 << 10,
+		WriteBufferSize:       64 << 10,
+	},
 	CheckRedirect: func(_ *http.Request, via []*http.Request) error {
 		if len(via) >= 8 {
 			return errors.New("stopped after 8 redirects")
@@ -108,11 +137,11 @@ func (e *Engine) AddDirectDownloadWithOptions(spec DirectDownload, opts AddOptio
 	if !safeDirectFilename(spec.Name) {
 		return metainfo.Hash{}, fmt.Errorf("unsafe file name %q", spec.Name)
 	}
-	e.mu.Lock()
+	e.mu.RLock()
 	if existing, ok := e.direct[directHash(spec.URL)]; ok {
 		opts.DownloadDir = existing.downloadDir
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	dataPath, ok := safeDataPath(opts.DownloadDir, spec.Name)
 	if !ok {
 		return metainfo.Hash{}, fmt.Errorf("unsafe file name %q", spec.Name)
@@ -169,7 +198,8 @@ func (e *Engine) AddDirectDownloadWithOptions(spec DirectDownload, opts AddOptio
 	it.lockedOrigin = lockedOrigin
 	e.direct[h] = it
 	if existingDone {
-		it.done, it.length, it.state = existingSize, existingSize, StateDone
+		it.done.Store(existingSize)
+		it.length, it.state = existingSize, StateDone
 		return h, nil
 	}
 	e.startDirectLocked(it)
@@ -198,9 +228,9 @@ func (e *Engine) startDirectLocked(it *directItem) {
 	}()
 }
 
-// runDirect performs the whole transfer: prefix-hash an existing .part file,
-// request the remainder with a Range header, stream to disk while hashing,
-// then verify and rename into place.
+// runDirect performs the whole transfer: prefix-hash an existing .part file
+// (only when a checksum is configured), request the remainder with a Range
+// header, stream to disk while hashing, then verify and rename into place.
 func (e *Engine) runDirect(ctx context.Context, it *directItem) {
 	dest := it.dataPath
 	if dest == "" {
@@ -228,7 +258,8 @@ func (e *Engine) runDirect(ctx context.Context, it *directItem) {
 			e.mu.Unlock()
 			return
 		}
-		it.done, it.length, it.state, it.cancel = fi.Size(), fi.Size(), StateDone, nil
+		it.done.Store(fi.Size())
+		it.length, it.state, it.cancel = fi.Size(), StateDone, nil
 		e.mu.Unlock()
 		return
 	}
@@ -246,9 +277,7 @@ func (e *Engine) runDirect(ctx context.Context, it *directItem) {
 
 	hasher, _ := it.checksum.newHash()
 	offset := hashExistingPart(part, hasher)
-	e.mu.Lock()
-	it.done = offset
-	e.mu.Unlock()
+	it.done.Store(offset)
 
 	resp, err := e.openDirect(ctx, it, offset)
 	if err != nil {
@@ -261,6 +290,7 @@ func (e *Engine) runDirect(ctx context.Context, it *directItem) {
 		// server ignored the Range request: start over
 		offset = 0
 		hasher, _ = it.checksum.newHash()
+		it.done.Store(0)
 	}
 	length := totalLength(resp, offset)
 	if it.expectedSize > 0 && length > 0 && length != it.expectedSize {
@@ -296,19 +326,18 @@ func (e *Engine) runDirect(ctx context.Context, it *directItem) {
 		return
 	}
 
-	e.mu.Lock()
-	downloaded := it.done
-	e.mu.Unlock()
+	downloaded := it.done.Load()
 	if it.expectedSize > 0 && downloaded != it.expectedSize {
 		_ = os.Remove(part)
 		e.failDirect(ctx, it, fmt.Errorf("downloaded %d bytes, expected %d", downloaded, it.expectedSize))
 		return
 	}
-	if !it.checksum.Empty() {
+	if !it.checksum.Empty() && hasher != nil {
 		if got := hex.EncodeToString(hasher.Sum(nil)); got != it.checksum.Hex {
 			os.Remove(part)
+			it.done.Store(0)
 			e.mu.Lock()
-			it.done, it.state, it.cancel = 0, StatePaused, nil
+			it.state, it.cancel = StatePaused, nil
 			it.note = it.checksum.Label() + " checksum mismatch - data discarded, press p to retry"
 			e.mu.Unlock()
 			return
@@ -319,18 +348,24 @@ func (e *Engine) runDirect(ctx context.Context, it *directItem) {
 		return
 	}
 	e.mu.Lock()
-	it.done, it.state, it.cancel = it.length, StateDone, nil
-	if it.length == 0 { // server never reported a length
+	finalLen := it.length
+	if finalLen == 0 { // server never reported a length
 		if fi, err := os.Stat(dest); err == nil {
-			it.done, it.length = fi.Size(), fi.Size()
+			finalLen = fi.Size()
+			it.length = finalLen
 		}
 	}
+	it.done.Store(finalLen)
+	it.state, it.cancel = StateDone, nil
 	e.mu.Unlock()
 }
 
-// copyDirect streams body to the file and hasher, publishing progress.
+// copyDirect streams body to the file and optional hasher, publishing progress
+// atomically with zero mutex contention.
 func (e *Engine) copyDirect(it *directItem, f *os.File, body io.Reader, hasher hash.Hash, offset int64) error {
-	buf := make([]byte, 128<<10)
+	bufPtr := directCopyBufPool.Get().(*[]byte)
+	defer directCopyBufPool.Put(bufPtr)
+	buf := *bufPtr
 	done := offset
 	for {
 		n, rerr := body.Read(buf)
@@ -341,11 +376,11 @@ func (e *Engine) copyDirect(it *directItem, f *os.File, body io.Reader, hasher h
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				return werr
 			}
-			hasher.Write(buf[:n])
+			if hasher != nil {
+				hasher.Write(buf[:n])
+			}
 			done += int64(n)
-			e.mu.Lock()
-			it.done = done
-			e.mu.Unlock()
+			it.done.Store(done)
 		}
 		if rerr == io.EOF {
 			return nil
@@ -454,13 +489,23 @@ func shortNetErr(err error) string {
 
 // hashExistingPart feeds an existing partial file through the hasher so the
 // final digest covers the whole file, returning its size (0 = start fresh).
+// When hasher is nil (unverified download), it avoids reading the file at all.
 func hashExistingPart(part string, hasher hash.Hash) int64 {
+	if hasher == nil {
+		fi, err := os.Stat(part)
+		if err != nil {
+			return 0
+		}
+		return fi.Size()
+	}
 	f, err := os.Open(part)
 	if err != nil {
 		return 0
 	}
 	defer f.Close()
-	n, err := io.Copy(hasher, f)
+	bufPtr := directCopyBufPool.Get().(*[]byte)
+	defer directCopyBufPool.Put(bufPtr)
+	n, err := io.CopyBuffer(hasher, f, *bufPtr)
 	if err != nil {
 		hasher.Reset()
 		return 0
@@ -493,14 +538,15 @@ func totalLength(resp *http.Response, offset int64) int64 {
 // directSnapshot renders a direct download in the shared Snapshot shape.
 // Caller holds e.mu.
 func (e *Engine) directSnapshot(h metainfo.Hash, it *directItem, now time.Time) Snapshot {
+	done := it.done.Load()
 	s := Snapshot{
 		Hash: h, Name: it.name, Magnet: it.url,
 		DownloadDir: it.downloadDir, DataPath: it.dataPath,
-		BytesCompleted: it.done, Length: it.length,
+		BytesCompleted: done, Length: it.length,
 		State: it.state, Note: it.note,
 	}
 	if it.state == StateDownloading {
-		it.samples.push(sample{at: now, bytes: it.done})
+		it.samples.pushRateLimited(sample{at: now, bytes: done})
 		s.SpeedBps = it.samples.speedBps()
 		if s.SpeedBps > 0 && s.Length > s.BytesCompleted {
 			s.ETA = time.Duration(float64(s.Length-s.BytesCompleted) / s.SpeedBps * float64(time.Second))
@@ -568,38 +614,38 @@ func (e *Engine) removeDirect(h metainfo.Hash, it *directItem, deleteData bool) 
 }
 
 func (e *Engine) verifyDirectDownload(ctx context.Context, h metainfo.Hash) (result VerifyResult, err error) {
-	e.mu.Lock()
+	e.mu.RLock()
 	if e.closing {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return result, errors.New("engine is closing")
 	}
 	it, ok := e.direct[h]
 	if !ok {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return result, errors.New("unknown download")
 	}
 	if it.state == StateVerifying {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return result, ErrVerificationInProgress
 	}
 	if it.state != StateDone {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return result, ErrVerificationIncomplete
 	}
 	checksum := it.checksum
 	if checksum.Empty() {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return result, ErrNoChecksum
 	}
 	dest := it.dataPath
 	if dest == "" {
 		dest, ok = safeDataPath(it.downloadDir, it.name)
 		if !ok {
-			e.mu.Unlock()
+			e.mu.RUnlock()
 			return result, errors.New("download path is unavailable")
 		}
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	fi, err := os.Lstat(dest)
 	if err != nil {
@@ -627,7 +673,7 @@ func (e *Engine) verifyDirectDownload(ctx context.Context, h metainfo.Hash) (res
 		it.cancel()
 		it.cancel = nil
 	}
-	previousDone, previousLength, previousNote := it.done, it.length, it.note
+	previousDone, previousLength, previousNote := it.done.Load(), it.length, it.note
 	verifyCtx, cancel := context.WithCancel(ctx)
 	it.state = StateVerifying
 	it.note = "checking " + checksum.Label()
@@ -640,7 +686,8 @@ func (e *Engine) verifyDirectDownload(ctx context.Context, h metainfo.Hash) (res
 		e.mu.Lock()
 		if current, exists := e.direct[h]; exists && current == it {
 			if it.state == StateVerifying {
-				it.done, it.length, it.state = previousDone, previousLength, StateDone
+				it.done.Store(previousDone)
+				it.length, it.state = previousLength, StateDone
 				it.note = previousNote
 			}
 			it.verifyCancel = nil
@@ -661,10 +708,12 @@ func (e *Engine) verifyDirectFile(ctx context.Context, h metainfo.Hash, it *dire
 	defer f.Close()
 
 	hasher, err := checksum.newHash()
-	if err != nil {
+	if err != nil || hasher == nil {
 		return result, err
 	}
-	buf := make([]byte, 128<<10)
+	bufPtr := directCopyBufPool.Get().(*[]byte)
+	defer directCopyBufPool.Put(bufPtr)
+	buf := *bufPtr
 	for {
 		select {
 		case <-ctx.Done():
@@ -689,7 +738,8 @@ func (e *Engine) verifyDirectFile(ctx context.Context, h metainfo.Hash, it *dire
 	if got == checksum.Hex {
 		e.mu.Lock()
 		if current, ok := e.direct[h]; ok && current == it {
-			it.done, it.length, it.state = size, size, StateDone
+			it.done.Store(size)
+			it.length, it.state = size, StateDone
 			it.note = ""
 		}
 		e.mu.Unlock()
@@ -709,7 +759,8 @@ func (e *Engine) verifyDirectFile(ctx context.Context, h metainfo.Hash, it *dire
 	result.QuarantinePath = quarantine
 	e.mu.Lock()
 	if current, ok := e.direct[h]; ok && current == it {
-		it.done, it.length, it.state, it.cancel = 0, size, StatePaused, nil
+		it.done.Store(0)
+		it.length, it.state, it.cancel = size, StatePaused, nil
 		it.note = "checksum mismatch - moved to " + filepath.Base(quarantine) + "; press p to retry"
 	}
 	e.mu.Unlock()
@@ -723,10 +774,12 @@ func fileMatchesChecksum(filename string, checksum Checksum) (bool, error) {
 	}
 	defer f.Close()
 	hasher, err := checksum.newHash()
-	if err != nil {
+	if err != nil || hasher == nil {
 		return false, err
 	}
-	if _, err := io.Copy(hasher, f); err != nil {
+	bufPtr := directCopyBufPool.Get().(*[]byte)
+	defer directCopyBufPool.Put(bufPtr)
+	if _, err := io.CopyBuffer(hasher, f, *bufPtr); err != nil {
 		return false, err
 	}
 	return hex.EncodeToString(hasher.Sum(nil)) == checksum.Hex, nil

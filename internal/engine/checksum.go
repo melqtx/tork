@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"hash"
 	"strings"
+
+	sha256simd "github.com/minio/sha256-simd"
 )
 
 type ChecksumAlgorithm string
@@ -72,17 +74,17 @@ func (c Checksum) Validate() error {
 	return nil
 }
 
+// newHash returns nil, nil when the checksum is empty so callers skip hashing
+// entirely rather than reading and hashing gigabytes only to discard the digest.
 func (c Checksum) newHash() (hash.Hash, error) {
 	if c.Empty() {
-		// SHA-256 remains the streaming default for unverified downloads. The
-		// digest is discarded, but using one path keeps resume logic simple.
-		return sha256.New(), nil
+		return nil, nil
 	}
 	switch c.Algorithm {
 	case ChecksumSHA1:
 		return sha1.New(), nil
 	case ChecksumSHA256:
-		return sha256.New(), nil
+		return sha256simd.New(), nil
 	case ChecksumSHA512:
 		return sha512.New(), nil
 	default:

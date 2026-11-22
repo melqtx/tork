@@ -3,8 +3,11 @@ package engine
 import "time"
 
 // ring is a fixed-size ring buffer of (time, bytes) samples used to smooth
-// download speed over a ~5s window instead of instantaneous deltas.
-const ringSize = 10
+// download/upload speed over a ~5s window instead of instantaneous deltas.
+const (
+	ringSize          = 10
+	minSampleInterval = 400 * time.Millisecond
+)
 
 type sample struct {
 	at    time.Time
@@ -23,6 +26,18 @@ func (r *ring) push(s sample) {
 	if r.n < ringSize {
 		r.n++
 	}
+}
+
+// pushRateLimited ignores samples arriving faster than minSampleInterval so
+// ad-hoc Snapshot()/Snapshots() calls never pollute the smoothing window.
+func (r *ring) pushRateLimited(s sample) {
+	if r.n > 0 {
+		newest := r.buf[(r.head-1+ringSize)%ringSize]
+		if s.at.Sub(newest.at) < minSampleInterval {
+			return
+		}
+	}
+	r.push(s)
 }
 
 // speedBps returns bytes/sec across the oldest and newest samples.
