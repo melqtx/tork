@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"time"
 )
 
@@ -39,6 +38,10 @@ type Entry struct {
 type State struct {
 	Entries     []Entry         `json:"entries"`
 	Preferences json.RawMessage `json:"preferences,omitempty"`
+
+	index      map[string]int
+	indexedLen int
+	cache      saveCache
 }
 
 // Load restores a last-good snapshot when the primary state is missing or damaged.
@@ -49,8 +52,13 @@ func Load(path string) (*State, error) {
 		return nil, fmt.Errorf("read state: %w", err)
 	}
 	var s *State
+	var diskBytes []byte
+	var restoredBackup []byte
 	if !missing {
 		s, err = decodeState(data)
+		if err == nil {
+			diskBytes = data
+		}
 	}
 	if missing || err != nil {
 		backup, backupErr := os.ReadFile(path + ".lastgood")
@@ -72,11 +80,19 @@ func Load(path string) (*State, error) {
 		if err := writeStateFile(path, backup); err != nil {
 			return nil, fmt.Errorf("restore state: %w", err)
 		}
+		diskBytes = backup
+		restoredBackup = backup
 		fmt.Fprintf(os.Stderr, "tork: restored download state from %s.lastgood\n", path)
 	}
+	// Seed the save cache using the on-disk snapshot before recoverMove mutates
+	// entries in memory, so Save() knows the exact bytes currently on disk.
+	diskMeta := stateMetaFingerprint(s)
+	info, _ := os.Stat(path)
+	s.cache.seedFromLoad(path, diskBytes, info, diskMeta, restoredBackup)
 	for i := range s.Entries {
 		recoverMove(&s.Entries[i])
 	}
+	s.rebuildIndex()
 	return s, nil
 }
 
@@ -93,42 +109,122 @@ func decodeState(data []byte) (*State, error) {
 
 // Save writes atomically via temp file + rename.
 func (s *State) Save(path string) error {
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
+	return s.cache.save(path, s)
+}
+
+func (s *State) rebuildIndex() {
+	if s.index == nil {
+		s.index = make(map[string]int, len(s.Entries))
+	} else {
+		clear(s.index)
 	}
-	pending := false
-	for _, entry := range s.Entries {
-		if entry.PendingMove != nil {
-			pending = true
-			break
+	for i := range s.Entries {
+		if _, exists := s.index[s.Entries[i].Magnet]; !exists {
+			s.index[s.Entries[i].Magnet] = i
 		}
 	}
-	return saveStateBytes(path, data, pending)
+	s.indexedLen = len(s.Entries)
+}
+
+func (s *State) ensureIndex() {
+	if s.index == nil || s.indexedLen != len(s.Entries) {
+		s.rebuildIndex()
+	}
+}
+
+func (s *State) lookupIndex(magnet string) (int, bool) {
+	s.ensureIndex()
+	if idx, ok := s.index[magnet]; ok {
+		if idx >= 0 && idx < len(s.Entries) && s.Entries[idx].Magnet == magnet {
+			return idx, true
+		}
+		// Direct mutation of s.Entries[idx].Magnet invalidated the index.
+		s.rebuildIndex()
+		idx, ok = s.index[magnet]
+		return idx, ok
+	}
+	return -1, false
 }
 
 // Upsert adds the entry or replaces an existing one with the same magnet.
 func (s *State) Upsert(e Entry) {
-	for i := range s.Entries {
-		if s.Entries[i].Magnet == e.Magnet {
-			s.Entries[i] = e
-			return
-		}
+	if idx, ok := s.lookupIndex(e.Magnet); ok {
+		s.Entries[idx] = e
+		return
 	}
+	s.index[e.Magnet] = len(s.Entries)
 	s.Entries = append(s.Entries, e)
+	s.indexedLen = len(s.Entries)
 }
 
 func (s *State) Remove(magnet string) {
-	s.Entries = slices.DeleteFunc(s.Entries, func(e Entry) bool { return e.Magnet == magnet })
+	idx, ok := s.lookupIndex(magnet)
+	if !ok {
+		return
+	}
+	// If the index had one entry per slice element (normal invariant), remove
+	// in-place while preserving order and updating shifted indices.
+	if len(s.index) == len(s.Entries) {
+		copy(s.Entries[idx:], s.Entries[idx+1:])
+		s.Entries[len(s.Entries)-1] = Entry{}
+		s.Entries = s.Entries[:len(s.Entries)-1]
+		delete(s.index, magnet)
+		for j := idx; j < len(s.Entries); j++ {
+			s.index[s.Entries[j].Magnet] = j
+		}
+		s.indexedLen = len(s.Entries)
+		return
+	}
+	// Fallback when direct struct literals introduced duplicate magnets.
+	dst := s.Entries[:0]
+	for _, e := range s.Entries {
+		if e.Magnet != magnet {
+			dst = append(dst, e)
+		}
+	}
+	clear(s.Entries[len(dst):])
+	s.Entries = dst
+	s.rebuildIndex()
 }
 
 func (s *State) Find(magnet string) *Entry {
-	for i := range s.Entries {
-		if s.Entries[i].Magnet == magnet {
-			return &s.Entries[i]
-		}
+	if idx, ok := s.lookupIndex(magnet); ok {
+		return &s.Entries[idx]
 	}
 	return nil
+}
+
+// Clone returns a deep copy of the state safe for concurrent background saving.
+func (s *State) Clone() *State {
+	if s == nil {
+		return nil
+	}
+	cp := &State{}
+	if len(s.Preferences) > 0 {
+		cp.Preferences = append(json.RawMessage(nil), s.Preferences...)
+	}
+	if len(s.Entries) > 0 {
+		cp.Entries = make([]Entry, len(s.Entries))
+		for i, e := range s.Entries {
+			if e.PendingMove != nil {
+				mv := *e.PendingMove
+				e.PendingMove = &mv
+			}
+			if e.Seed != nil {
+				v := *e.Seed
+				e.Seed = &v
+			}
+			if e.CompletedAt != nil {
+				t := *e.CompletedAt
+				e.CompletedAt = &t
+			}
+			if len(e.Excluded) > 0 {
+				e.Excluded = append([]int(nil), e.Excluded...)
+			}
+			cp.Entries[i] = e
+		}
+	}
+	return cp
 }
 
 func Bool(v bool) *bool { return &v }
