@@ -194,6 +194,18 @@ func (s *State) Find(magnet string) *Entry {
 	return nil
 }
 
+// FindCopy returns a value copy of the entry for magnet.
+func (s *State) FindCopy(magnet string) (Entry, bool) {
+	if idx, ok := s.lookupIndex(magnet); ok {
+		e := s.Entries[idx]
+		if len(e.Excluded) > 0 {
+			e.Excluded = append([]int(nil), e.Excluded...)
+		}
+		return e, true
+	}
+	return Entry{}, false
+}
+
 // Clone returns a deep copy of the state safe for concurrent background saving.
 func (s *State) Clone() *State {
 	if s == nil {
