@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -9,6 +10,7 @@ import (
 	"github.com/melqtx/tork/internal/aggregator"
 	"github.com/melqtx/tork/internal/engine"
 	"github.com/melqtx/tork/internal/provider"
+	"github.com/melqtx/tork/internal/state"
 )
 
 // Search messages carry the generation that created them. A cancelled search
@@ -98,6 +100,58 @@ type verifyDoneMsg struct {
 	magnet string
 	result engine.VerifyResult
 	err    error
+}
+
+// trackerScrapeMsg carries live BEP 15 UDP tracker scrape counts back to the
+// results list for the matching search generation.
+type trackerScrapeMsg struct {
+	searchID uint64
+	results  map[[20]byte]provider.ScrapeResult
+}
+
+// metaReadyMsg fires immediately when Engine receives torrent metadata so the
+// preview screen refreshes at 0ms instead of waiting for the next stats tick.
+type metaReadyMsg struct {
+	hash metainfo.Hash
+}
+
+// prefetchHoverMsg triggers a debounced speculative metadata prefetch for the
+// result currently under the cursor.
+type prefetchHoverMsg struct {
+	searchID uint64
+	seq      uint64
+	magnet   string
+}
+
+type deleteDataDoneMsg struct {
+	name string
+	err  error
+}
+
+type pathActionDoneMsg struct {
+	action  pathAction
+	entry   state.Entry
+	oldPath string
+	err     error
+}
+
+// waitForMetaReady listens on Engine.MetaReadyNotify until metadata arrives or
+// ctx is cancelled (leaving preview / shutdown).
+func waitForMetaReady(ctx context.Context, ch <-chan metainfo.Hash) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		select {
+		case h, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			return metaReadyMsg{hash: h}
+		case <-ctx.Done():
+			return nil
+		}
+	}
 }
 
 // waitForResult pumps one item off the search results channel into the tea

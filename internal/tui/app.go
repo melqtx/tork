@@ -3,8 +3,10 @@
 package tui
 
 import (
+	"context"
 	"io"
 	"strings"
+	"testing"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -13,6 +15,7 @@ import (
 	"github.com/melqtx/tork/internal/config"
 	"github.com/melqtx/tork/internal/engine"
 	"github.com/melqtx/tork/internal/health"
+	"github.com/melqtx/tork/internal/provider"
 	"github.com/melqtx/tork/internal/state"
 )
 
@@ -34,7 +37,12 @@ type App struct {
 	agg     *aggregator.Aggregator
 	nextAgg *aggregator.Aggregator // saved source choices for the next search
 	st      *state.State
+	saver   *state.AsyncSaver
 	health  *health.Store
+
+	appCtx    context.Context
+	appCancel context.CancelFunc
+	detached  bool
 
 	screen        screen
 	downloadsFrom screen
@@ -65,16 +73,22 @@ type App struct {
 }
 
 func New(cfg *config.Config, eng *engine.Engine, agg *aggregator.Aggregator, st *state.State, hs *health.Store) *App {
+	appCtx, appCancel := context.WithCancel(context.Background())
 	a := &App{
 		cfg:       cfg,
 		eng:       eng,
 		agg:       agg,
 		st:        st,
 		health:    hs,
+		appCtx:    appCtx,
+		appCancel: appCancel,
 		search:    newSearchModel(),
 		isos:      newISOsModel(),
 		results:   newResultsModel(cfg.Ranking),
 		downloads: newDownloadsModel(),
+	}
+	if cfg != nil && !testing.Testing() {
+		a.saver = state.NewAsyncSaver(cfg.StatePath(), 250*time.Millisecond)
 	}
 	if runtime := cfg.ProxyRuntime(); runtime != nil && runtime.Enabled() {
 		a.proxy.state = proxyBadgeUnverified
@@ -83,6 +97,86 @@ func New(cfg *config.Config, eng *engine.Engine, agg *aggregator.Aggregator, st 
 	a.restorePreferences()
 	a.refreshDownloadItems()
 	return a
+}
+
+func (a *App) proxyEnabled() bool {
+	if a.cfg == nil {
+		return false
+	}
+	rt := a.cfg.ProxyRuntime()
+	return rt != nil && rt.Enabled()
+}
+
+func (a *App) quit() tea.Cmd {
+	a.shutdown()
+	return tea.Quit
+}
+
+func (a *App) lifecycleCtx() context.Context {
+	if a.appCtx != nil {
+		return a.appCtx
+	}
+	return context.Background()
+}
+
+// SetAttached implements session.AttachmentAware so detached background
+// sessions drop idle polling and skip view projections.
+func (a *App) SetAttached(attached bool) {
+	wasDetached := a.detached
+	a.detached = !attached
+	if attached && wasDetached {
+		a.downloads.itemsReady = false
+	}
+}
+
+func (a *App) shutdown() {
+	a.closeSourceEditor()
+	a.preview.stopMetaWatch()
+	if a.results.cancel != nil {
+		a.results.cancel()
+		a.results.cancel = nil
+	}
+	a.cancelResolve()
+	if a.appCancel != nil {
+		a.appCancel()
+	}
+	if a.saver != nil {
+		_ = a.saver.Close()
+	}
+}
+
+func prewarmProviderURLs(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	defaults := map[string]string{
+		"knaben":           "https://api.knaben.org/v1",
+		"yts":              "https://yts.mx",
+		"nyaa":             "https://nyaa.si",
+		"eztv":             "https://eztvx.to",
+		"1337x":            "https://1337x.to",
+		"x1337":            "https://1337x.to",
+		"piratebay":        "https://apibay.org",
+		"piratebay-movies": "https://apibay.org",
+		"piratebay-tv":     "https://apibay.org",
+		"rarbg":            "https://therarbg.to",
+		"limetorrents":     "https://www.limetorrents.fun",
+	}
+	urls := make([]string, 0, len(cfg.Providers))
+	for id, p := range cfg.Providers {
+		if !p.Enabled {
+			continue
+		}
+		if bases := p.BaseURLs(); len(bases) > 0 {
+			urls = append(urls, bases[0])
+		} else if p.SearchURL != "" {
+			raw := strings.ReplaceAll(strings.ReplaceAll(p.SearchURL, "{query}", "test"), "%s", "test")
+			urls = append(urls, raw)
+		} else if u, ok := defaults[id]; ok {
+			urls = append(urls, u)
+		}
+	}
+	return urls
 }
 
 // ShowDownloads opens the app on the downloads screen (used after autopilot
@@ -94,14 +188,25 @@ func (a *App) SetClipboardOutput(out io.Writer) { a.clipboardOutput = out }
 func (a *App) Init() tea.Cmd {
 	// pick up torrents resumed from state.json at startup
 	cmds := []tea.Cmd{a.search.input.Focus(), a.startDownloadPathCheck(true)}
-	if snaps := a.eng.Snapshots(); len(snaps) > 0 {
-		a.downloads.snaps = snaps
-		a.downloads.ticking = true
-		cmds = append(cmds, tickCmd(a.tickInterval()))
+	if a.eng != nil {
+		if snaps := a.eng.Snapshots(); len(snaps) > 0 {
+			a.downloads.snaps = snaps
+			a.downloads.ticking = true
+			cmds = append(cmds, tickCmd(a.tickInterval()))
+		}
 	}
 	a.refreshDownloadItems()
 	if proxyCmd := a.startProxyCheck(time.Now()); proxyCmd != nil {
 		cmds = append(cmds, proxyCmd)
+	}
+	if !testing.Testing() && a.cfg != nil && !a.proxyEnabled() {
+		if urls := prewarmProviderURLs(a.cfg); len(urls) > 0 {
+			ctx := a.lifecycleCtx()
+			cmds = append(cmds, func() tea.Msg {
+				provider.PrewarmConnections(ctx, urls, nil)
+				return nil
+			})
+		}
 	}
 	if a.startup != nil {
 		cmds = append(cmds, a.startup)
@@ -128,7 +233,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if msg.String() == "ctrl+c" {
-			a.closeSourceEditor()
+			a.shutdown()
 			return a, tea.Quit
 		}
 		if !a.navigationLocked() && !a.showHelp {
@@ -210,12 +315,17 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case tickMsg:
-		a.downloads.snaps = a.eng.Snapshots()
+		if a.eng != nil {
+			a.downloads.snaps = a.eng.Snapshots()
+		}
 		saveCmd := a.syncCompletedToState()
-		a.refreshDownloadItems()
+		var pathCmd tea.Cmd
+		if !a.detached {
+			a.refreshDownloadItems()
+			pathCmd = a.startDownloadPathCheck(false)
+		}
 		proxyCmd := a.startProxyCheck(time.Time(msg))
-		pathCmd := a.startDownloadPathCheck(false)
-		if a.screen == screenPreview {
+		if a.screen == screenPreview && !a.preview.ready {
 			a.preview.refresh(a.eng)
 		}
 		if a.tickShouldContinue() {
@@ -223,6 +333,30 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		a.downloads.ticking = false
 		return a, tea.Batch(saveCmd, proxyCmd, pathCmd)
+
+	case metaReadyMsg:
+		if a.screen == screenPreview && !a.preview.ready {
+			if msg.hash == a.preview.hash {
+				a.preview.refresh(a.eng)
+				if a.preview.ready {
+					a.preview.stopMetaWatch()
+					return a, nil
+				}
+			}
+			if a.preview.metaCtx != nil && a.preview.metaCtx.Err() == nil && a.eng != nil {
+				return a, waitForMetaReady(a.preview.metaCtx, a.eng.MetaReadyNotify())
+			}
+		}
+		return a, nil
+
+	case deleteDataDoneMsg:
+		if msg.err != nil {
+			return a, a.showError("delete data failed: " + msg.err.Error())
+		}
+		return a, nil
+
+	case pathActionDoneMsg:
+		return a, a.onPathActionDone(msg)
 
 	case bulkTransferMsg:
 		return a, a.onBulkTransfer(msg)
@@ -243,7 +377,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case organizationSavedMsg:
 		return a, a.onOrganizationSaved(msg)
 
-	case resultMsg, resultsClosedMsg, statusMsg, statusClosedMsg, magnetResolvedMsg:
+	case resultMsg, resultsClosedMsg, statusMsg, statusClosedMsg, magnetResolvedMsg, trackerScrapeMsg, prefetchHoverMsg:
 		// Search streams keep progressing even while the user checks downloads or
 		// the ISO shelf. updateResults only changes the visible screen when a
 		// selected action completes, so processing these globally is safe.
@@ -339,9 +473,9 @@ func (a *App) View() string {
 }
 
 // tickShouldContinue keeps the stats tick armed while there is something to
-// watch: active downloads or a preview awaiting metadata.
+// watch: active downloads or a preview still awaiting metadata.
 func (a *App) tickShouldContinue() bool {
-	if a.screen == screenPreview {
+	if a.screen == screenPreview && !a.preview.ready {
 		return true
 	}
 	for _, s := range a.downloads.snaps {
@@ -363,10 +497,29 @@ func (a *App) ensureTick() tea.Cmd {
 }
 
 // tickInterval keeps the dashboard fluid without sampling every torrent four
-// times a second. Two visual updates per second are ample for terminal progress
-// bars; background screens sample more lazily and still persist every change.
+// times a second. Detached sessions drop to 10s, seeding-only sessions drop to
+// 5s, and active downloads render at 500ms while visible.
 func (a *App) tickInterval() time.Duration {
-	if a.screen == screenDownloads || a.screen == screenPreview {
+	if a.detached {
+		return 10 * time.Second
+	}
+	if a.screen == screenPreview && !a.preview.ready {
+		return 500 * time.Millisecond
+	}
+	hasActive := false
+	hasSeeding := false
+	for _, s := range a.downloads.snaps {
+		switch s.State {
+		case engine.StateFetchingMeta, engine.StatePreviewing, engine.StateDownloading, engine.StateVerifying:
+			hasActive = true
+		case engine.StateSeeding:
+			hasSeeding = true
+		}
+	}
+	if !hasActive && hasSeeding {
+		return 5 * time.Second
+	}
+	if a.screen == screenDownloads {
 		return 500 * time.Millisecond
 	}
 	return 1500 * time.Millisecond
@@ -377,9 +530,10 @@ func (a *App) onPreviewReady(msg previewReadyMsg) tea.Cmd {
 	if msg.err != nil {
 		return a.showError("preview failed: " + msg.err.Error())
 	}
+	a.preview.stopMetaWatch()
 	a.preview = newPreviewModel(msg.hash, msg.magnet, msg.name, msg.from, msg.owned)
 	a.preview.category, a.preview.categorySource = msg.category, msg.categorySource
-	if !msg.owned && a.st != nil {
+	if !msg.owned && a.st != nil && a.eng != nil {
 		if snap, ok := a.eng.Snapshot(msg.hash); ok {
 			if entry := a.findDownloadEntry(snap.Magnet); entry != nil {
 				a.preview.category, a.preview.categorySource = entry.Category, entry.CategorySource
@@ -388,7 +542,16 @@ func (a *App) onPreviewReady(msg previewReadyMsg) tea.Cmd {
 	}
 	a.screen = screenPreview
 	a.preview.refresh(a.eng) // metadata may already be cached
-	return a.ensureTick()
+	if !a.preview.ready && a.eng != nil {
+		ctx, cancel := context.WithCancel(a.lifecycleCtx())
+		a.preview.metaCtx = ctx
+		a.preview.metaCancel = cancel
+		return tea.Batch(a.ensureTick(), waitForMetaReady(ctx, a.eng.MetaReadyNotify()))
+	}
+	if a.tickShouldContinue() {
+		return a.ensureTick()
+	}
+	return nil
 }
 
 // typing reports whether a text input currently owns the keyboard, so global
@@ -429,6 +592,7 @@ func (a *App) navigate(target screen) tea.Cmd {
 		return a.startDownloadPathCheck(false)
 	}
 	if target == screenSources {
+		a.invalidateSourceCache()
 		return a.checkEnabledSources(false)
 	}
 	return nil
@@ -562,7 +726,37 @@ func applySnapshotToEntry(e *state.Entry, s engine.Snapshot) (meta, progress boo
 }
 
 func (a *App) saveState() tea.Cmd {
+	return a.saveStateAsync()
+}
+
+func (a *App) saveStateAsync() tea.Cmd {
 	if a.downloads.moving || a.downloads.bulk != nil {
+		return nil
+	}
+	if a.st == nil || a.cfg == nil {
+		return nil
+	}
+	if a.saver != nil {
+		a.saver.Schedule(a.st)
+		if err := a.saver.LastError(); err != nil {
+			return a.showError("save failed: " + err.Error())
+		}
+		return nil
+	}
+	return a.saveStateSync()
+}
+
+func (a *App) saveStateSync() tea.Cmd {
+	if a.downloads.moving || a.downloads.bulk != nil {
+		return nil
+	}
+	if a.st == nil || a.cfg == nil {
+		return nil
+	}
+	if a.saver != nil {
+		if err := a.saver.SaveNow(a.st); err != nil {
+			return a.showError("save failed: " + err.Error())
+		}
 		return nil
 	}
 	if err := a.st.Save(a.cfg.StatePath()); err != nil {

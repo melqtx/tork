@@ -10,8 +10,11 @@ import (
 
 var browseCategories = []string{"All", "Games", "Movies", "TV", "Anime", "Software", "Music", "Books", "Other"}
 
-func browseCategory(row scoredRow) string {
-	c := strings.ToLower(row.res.Category)
+func browseCategoryFor(raw string) string {
+	if raw == "" {
+		return "Other"
+	}
+	c := strings.ToLower(raw)
 	switch {
 	case strings.Contains(c, "anime"):
 		return "Anime"
@@ -29,6 +32,13 @@ func browseCategory(row scoredRow) string {
 		return "Books"
 	}
 	return "Other"
+}
+
+func browseCategory(row scoredRow) string {
+	if row.computed {
+		return row.browseCat
+	}
+	return browseCategoryFor(row.res.Category)
 }
 
 func (a *App) browseWidth() int {
@@ -79,7 +89,7 @@ func (a *App) updateBrowseNav(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	total := len(browseCategories) + 3
 	switch msg.String() {
 	case "q":
-		return a, tea.Quit
+		return a, a.quit()
 	case "up", "k":
 		r.navCursor = max(0, r.navCursor-1)
 	case "down", "j":
@@ -145,6 +155,7 @@ func (a *App) viewBrowse() string {
 		}
 		body += padLines(styleDim.Render(truncate(message, w)), a.browseRows())
 	} else {
+		lay := browseReleaseLayout(w - 1)
 		body += renderWindow(&r.win, len(r.visible), a.browseRows(), w, func(i int, selected bool) string {
 			row := r.rows[r.visible[i]]
 			size := "?"
@@ -152,7 +163,7 @@ func (a *App) viewBrowse() string {
 				size = humanBytes(row.res.SizeBytes)
 			}
 			seeds := reportedCount(row.res.Seeders, row.res.KnownSeeders())
-			return browseReleaseLayout(w-1).render(readableReleaseTitle(row.res.Title), releaseQuality(row), size, seeds, false)
+			return lay.renderStyled(rowReadableTitle(row), releaseQuality(row), size, seeds, false, selected)
 		})
 	}
 	if a.bodyHeight() >= 12 {

@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -269,7 +269,7 @@ func (a *App) updateDownloads(msg tea.Msg) (tea.Model, tea.Cmd) {
 		d.organizationPlan = a.buildOrganizationPlan()
 		return a, nil
 	case "q":
-		return a, tea.Quit
+		return a, a.quit()
 	case "esc":
 		return a, a.navigate(a.downloadsFrom)
 	case "up", "k":
@@ -436,9 +436,9 @@ func overlayBottomRight(base, toast string, width int) string {
 	}
 	for i, tl := range toastLines {
 		idx := top + i
-		keep := max(0, width-lipgloss.Width(tl)-1)
+		keep := max(0, width-fastWidth(tl)-1)
 		left := ansi.Truncate(baseLines[idx], keep, "")
-		baseLines[idx] = left + strings.Repeat(" ", max(1, keep-lipgloss.Width(left)+1)) + tl
+		baseLines[idx] = left + repeatSpace(max(1, keep-fastWidth(left)+1)) + tl
 	}
 	return strings.Join(baseLines, "\n")
 }
@@ -473,6 +473,15 @@ func (a *App) updatePathPrompt(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !ok {
 			return a, a.showError("download is no longer in the list")
 		}
+		return a, a.startPathAction(action, it, target)
+	}
+	var cmd tea.Cmd
+	d.prompt.input, cmd = d.prompt.input.Update(key)
+	return a, cmd
+}
+
+func (a *App) startPathAction(action pathAction, it downloadItem, target string) tea.Cmd {
+	if a.cfg == nil || a.st == nil {
 		var err error
 		if action == pathActionMove {
 			err = a.moveDownload(it, target)
@@ -480,13 +489,56 @@ func (a *App) updatePathPrompt(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			err = a.relinkDownload(it, target)
 		}
 		if err != nil {
-			return a, a.showError(err.Error())
+			return a.showError(err.Error())
 		}
-		return a, tea.Batch(a.saveState(), a.ensureTick())
+		return tea.Batch(a.saveState(), a.ensureTick())
 	}
-	var cmd tea.Cmd
-	d.prompt.input, cmd = d.prompt.input.Update(key)
-	return a, cmd
+	if a.saver != nil {
+		_ = a.saver.Flush()
+	}
+	cfg := *a.cfg
+	snapshot := *a.st
+	snapshot.Entries = slices.Clone(a.st.Entries)
+	saved := &snapshot
+	worker := &App{cfg: &cfg, eng: a.eng, st: saved, downloads: newDownloadsModel()}
+	a.downloads.moving = true
+	oldPath := it.DataPath
+	return func() tea.Msg {
+		var err error
+		if action == pathActionMove {
+			err = worker.moveDownload(it, target)
+		} else {
+			err = worker.relinkDownload(it, target)
+		}
+		var entry state.Entry
+		if e := saved.Find(it.Magnet); e != nil {
+			entry = *e
+		}
+		return pathActionDoneMsg{action: action, entry: entry, oldPath: oldPath, err: err}
+	}
+}
+
+func (a *App) onPathActionDone(msg pathActionDoneMsg) tea.Cmd {
+	a.downloads.moving = false
+	if msg.entry.Magnet != "" && a.st != nil {
+		if e := a.st.Find(msg.entry.Magnet); e != nil {
+			*e = msg.entry
+		}
+	}
+	if a.eng != nil {
+		a.downloads.snaps = a.eng.Snapshots()
+	}
+	if msg.err == nil && msg.entry.DataPath != "" {
+		a.downloads.pathExists[msg.entry.DataPath] = true
+		if msg.action == pathActionMove && msg.oldPath != "" && msg.oldPath != msg.entry.DataPath {
+			delete(a.downloads.pathExists, msg.oldPath)
+		}
+	}
+	a.refreshDownloadItems()
+	if msg.err != nil {
+		return tea.Batch(a.saveStateSync(), a.showError(msg.err.Error()), a.ensureTick())
+	}
+	return tea.Batch(a.saveStateSync(), a.ensureTick())
 }
 
 func (a *App) updateRemoveConfirm(key tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -498,12 +550,35 @@ func (a *App) updateRemoveConfirm(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case "y", "enter":
 		d.confirmRemove = nil
-		if err := a.removeDownload(conf.item, conf.deleteData); err != nil {
-			return a, a.showError("remove failed: " + err.Error())
+		it := conf.item
+		if conf.deleteData {
+			if it.DataPath == "" {
+				return a, a.showError("remove failed: delete data refused: no saved path")
+			}
+			if !safeDownloadPath(it.DownloadDir, it.DataPath) {
+				return a, a.showError("remove failed: delete data refused: unsafe saved path")
+			}
 		}
-		d.snaps = a.eng.Snapshots()
+		if it.Live && a.eng != nil {
+			if err := a.eng.Remove(it.Hash, false); err != nil {
+				return a, a.showError("remove failed: " + err.Error())
+			}
+		}
+		if a.st != nil {
+			a.st.Remove(it.Magnet)
+		}
+		if a.eng != nil {
+			d.snaps = a.eng.Snapshots()
+		}
 		a.refreshDownloadItems()
-		return a, a.saveState()
+		saveCmd := a.saveState()
+		if !conf.deleteData {
+			return a, saveCmd
+		}
+		deleteCmd := func() tea.Msg {
+			return deleteDataDoneMsg{name: it.Name, err: deleteDownloadData(it)}
+		}
+		return a, tea.Batch(saveCmd, deleteCmd)
 	}
 	return a, nil
 }
@@ -802,8 +877,9 @@ func (a *App) verifyDownload(it downloadItem) tea.Cmd {
 	a.downloads.snaps = a.eng.Snapshots()
 	a.refreshDownloadItems()
 	magnet := it.Magnet
+	verifyCtx := a.lifecycleCtx()
 	return tea.Batch(a.saveState(), a.ensureTick(), func() tea.Msg {
-		result, err := a.eng.Verify(context.Background(), h)
+		result, err := a.eng.Verify(verifyCtx, h)
 		return verifyDoneMsg{hash: h, magnet: magnet, result: result, err: err}
 	})
 }
@@ -1223,29 +1299,37 @@ func (a *App) renderDownloadItem(it downloadItem, selected bool, width int) stri
 	}
 	badge := stateBadge(it.State)
 	kind := ""
+	kindW := 0
 	if directDownload(it) && width >= 44 {
 		kind = styleFaint.Render("direct") + "  "
+		kindW = 8
 	}
 	glyph := downloadStateGlyph(it.State) + " "
-	nameWidth := max(1, width-lipgloss.Width(marker)-lipgloss.Width(glyph)-lipgloss.Width(kind)-lipgloss.Width(badge)-2)
+	badgeW := fastWidth(badge)
+	// marker is always 2 cells, glyph + " " is always 2 cells.
+	nameWidth := max(1, width-2-2-kindW-badgeW-2)
 	name := nameStyle.Render(truncate(it.Name, nameWidth))
 	line1 := marker + glyph + name
 	right := kind + badge
-	if gap := width - lipgloss.Width(line1) - lipgloss.Width(right); gap > 0 {
-		line1 += strings.Repeat(" ", gap) + right
+	line1W := 4 + fastWidth(name)
+	rightW := kindW + badgeW
+	if gap := width - line1W - rightW; gap > 0 {
+		line1 += repeatSpace(gap) + right
 	} else {
 		line1 += " " + right
 	}
 
 	pct := fmt.Sprintf("%5.1f%%", it.Progress()*100)
 	activity := downloadRowActivity(it)
-	activityWidth := min(lipgloss.Width(activity), max(0, width/3))
-	if activityWidth > 0 {
+	actW := fastWidth(activity)
+	activityWidth := min(actW, max(0, width/3))
+	if activityWidth > 0 && actW > activityWidth {
 		activity = truncate(activity, activityWidth)
+		actW = fastWidth(activity)
 	}
-	barWidth := width - 4 - lipgloss.Width(pct) - 1
+	barWidth := width - 4 - len(pct) - 1
 	if activity != "" {
-		barWidth -= lipgloss.Width(activity) + 2
+		barWidth -= actW + 2
 	}
 	barWidth = max(4, min(44, barWidth))
 	line2 := "    " + progressRail(it.Progress(), barWidth) + " " + styleDim.Render(pct)
@@ -1327,7 +1411,7 @@ func clampProgress(progress float64) float64 { return max(0, min(1, progress)) }
 func progressRail(progress float64, width int) string {
 	width = max(1, width)
 	filled := int(clampProgress(progress)*float64(width) + 0.5)
-	return styleOK.Render(strings.Repeat("━", filled)) + styleRule.Render(strings.Repeat("─", width-filled))
+	return styleOK.Render(repeatRailFill(filled)) + styleRule.Render(repeatRule(width-filled))
 }
 
 func showDownloadNote(note string) bool {
@@ -1371,9 +1455,9 @@ func (a *App) downloadsOverview(m downloadMetrics, width int) string {
 	if m.Length > 0 && width >= 62 {
 		sizes = humanBytes(m.BytesCompleted) + " / " + humanBytes(m.Length)
 	}
-	railWidth := width - lipgloss.Width(percent) - 1
+	railWidth := width - len(percent) - 1
 	if sizes != "" {
-		railWidth -= lipgloss.Width(sizes) + 3
+		railWidth -= fastWidth(sizes) + 3
 	}
 	railWidth = max(4, min(56, railWidth))
 	line2 := progressRail(m.Progress(), railWidth) + " " + styleDim.Render(percent)
@@ -1385,11 +1469,20 @@ func (a *App) downloadsOverview(m downloadMetrics, width int) string {
 }
 
 func joinDownloadEnds(left, right string, width int) string {
-	if right == "" || lipgloss.Width(left)+lipgloss.Width(right)+2 > width {
+	if right == "" {
 		return truncate(left, width)
 	}
-	return left + strings.Repeat(" ", width-lipgloss.Width(left)-lipgloss.Width(right)) + right
+	lw, rw := fastWidth(left), fastWidth(right)
+	if lw+rw+2 > width {
+		return truncate(left, width)
+	}
+	return left + repeatSpace(width-lw-rw) + right
 }
+
+var styleDownloadDetailCard = lipgloss.NewStyle().
+	Border(lipgloss.RoundedBorder()).
+	BorderForeground(colBorder).
+	Padding(0, 1)
 
 func (a *App) downloadDetail(it downloadItem, width int) string {
 	if a.bodyHeight() < 20 || width < 44 {
@@ -1431,19 +1524,14 @@ func (a *App) downloadDetail(it downloadItem, width int) string {
 	actions := downloadActionHint(it)
 	innerWidth := max(1, width-6)
 	headerRight := stateBadge(it.State)
-	headerLeft := styleBrand.Render("selected") + styleFaint.Render("  ") + styleFg.Bold(true).Render(truncate(it.Name, max(1, innerWidth-lipgloss.Width("selected  ")-lipgloss.Width(headerRight)-2)))
+	headerLeft := styleBrand.Render("selected") + styleFaint.Render("  ") + styleFgBold.Render(truncate(it.Name, max(1, innerWidth-len("selected  ")-fastWidth(headerRight)-2)))
 	lines := []string{
 		joinDownloadEnds(headerLeft, headerRight, innerWidth),
 		styleFaint.Render("save     ") + styleDim.Render(a.downloadDisplayPath(path, max(1, innerWidth-9))),
 		styleFaint.Render("info     ") + styleDim.Render(truncate(strings.Join(info, " · "), max(1, innerWidth-9))),
 		styleFaint.Render("actions  ") + styleDim.Render(truncate(actions, max(1, innerWidth-9))),
 	}
-	return lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colBorder).
-		Padding(0, 1).
-		Width(max(1, width-4)).
-		Render(strings.Join(lines, "\n"))
+	return styleDownloadDetailCard.Width(max(1, width-4)).Render(strings.Join(lines, "\n"))
 }
 
 func downloadActionHint(it downloadItem) string {

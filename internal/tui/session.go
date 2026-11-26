@@ -13,6 +13,8 @@ import (
 // and file choices. An explicit CLI target still uses the normal preview flow.
 func (a *App) AttachSession(target *intake.Target) (tea.Cmd, error) {
 	a.background = true
+	a.detached = false
+	a.refreshDownloadItems()
 	if target != nil {
 		if a.navigationLocked() {
 			return nil, fmt.Errorf("finish or cancel the open dialog before opening another torrent")
@@ -28,12 +30,14 @@ func (a *App) AttachSession(target *intake.Target) (tea.Cmd, error) {
 		return a.search.input.Focus(), nil
 	}
 	if a.screen == screenSources {
+		a.invalidateSourceCache()
 		return a.checkEnabledSources(false), nil
 	}
 	return nil, nil
 }
 
 func (a *App) DetachSession() tea.Cmd {
+	a.detached = true
 	a.search.input.Blur()
 	// A pending clipboard lookup belongs to the terminal that requested it.
 	// Approved downloads may continue, but a late copy must not reach a new UI.
@@ -66,18 +70,16 @@ func (a *App) CheckpointSession() error {
 			}
 		}
 	}
+	if a.saver != nil {
+		return a.saver.SaveNow(a.st)
+	}
 	return a.st.Save(a.cfg.StatePath())
 }
 
 func (a *App) SessionStatus() string {
-	active, seeding := 0, 0
-	for _, s := range a.eng.Snapshots() {
-		switch s.State {
-		case engine.StateDownloading, engine.StateFetchingMeta, engine.StateVerifying:
-			active++
-		case engine.StateSeeding:
-			seeding++
-		}
+	if a.eng == nil {
+		return "0 active · 0 seeding"
 	}
+	active, seeding := a.eng.Counts()
 	return fmt.Sprintf("%d active · %d seeding", active, seeding)
 }

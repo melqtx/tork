@@ -47,6 +47,17 @@ func (a *App) nextBulkDownload() tea.Cmd {
 	}
 	a.downloads.bulk = nil
 	a.refreshDownloadItems()
+	var saveErr error
+	if a.st != nil && a.cfg != nil {
+		if a.saver != nil {
+			saveErr = a.saver.SaveNow(a.st)
+		} else {
+			saveErr = a.st.Save(a.cfg.StatePath())
+		}
+	}
+	if saveErr != nil {
+		return tea.Batch(a.showError("save failed: "+saveErr.Error()), a.ensureTick())
+	}
 	verb := "resumed"
 	if p.pause {
 		verb = "paused"
@@ -73,7 +84,13 @@ func (a *App) onBulkTransfer(msg bulkTransferMsg) tea.Cmd {
 	p.next++
 	a.downloads.snaps = a.eng.Snapshots()
 	a.refreshDownloadItems()
-	if err := a.st.Save(a.cfg.StatePath()); err != nil {
+	if a.saver != nil {
+		a.saver.Schedule(a.st)
+		if err := a.saver.LastError(); err != nil {
+			a.downloads.bulk = nil
+			return tea.Batch(a.showError("save failed: "+err.Error()), a.ensureTick())
+		}
+	} else if err := a.st.Save(a.cfg.StatePath()); err != nil {
 		a.downloads.bulk = nil
 		return tea.Batch(a.showError("save failed: "+err.Error()), a.ensureTick())
 	}

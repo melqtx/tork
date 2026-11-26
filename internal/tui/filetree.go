@@ -9,13 +9,18 @@ import (
 )
 
 type fileNode struct {
-	name      string
-	children  []*fileNode
-	fileIdx   int
-	length    int64
-	depth     int
-	collapsed bool
-	leaves    []int // cached descendant file indices for checkbox/toggle rendering
+	name          string
+	children      []*fileNode
+	fileIdx       int
+	length        int64
+	depth         int
+	collapsed     bool
+	leaves        []int     // cached descendant file indices for checkbox/toggle rendering
+	parent        *fileNode // parent folder pointer for O(depth) selection count propagation
+	includedCount int       // cached count of included descendant files
+	countsValid   bool      // true once includedCount is synced with previewModel.excluded
+	risk          string    // cached riskFor(f.Path) for file nodes
+	icon          string    // cached fileKind icon for file nodes
 }
 
 func buildFileTree(files []engine.FileInfo) *fileNode {
@@ -38,12 +43,14 @@ func buildFileTree(files []engine.FileInfo) *fileNode {
 				}
 				n := fileMaps[cur][part]
 				if n == nil {
-					n = &fileNode{name: part, fileIdx: f.Index}
+					icon, _ := fileKind(part)
+					n = &fileNode{name: part, fileIdx: f.Index, parent: cur, risk: riskFor(f.Path), icon: icon}
 					fileMaps[cur][part] = n
 					cur.children = append(cur.children, n)
 				}
 				n.length = f.Length
 				n.fileIdx = f.Index
+				n.risk = riskFor(f.Path)
 				continue
 			}
 			if dirMaps[cur] == nil {
@@ -51,7 +58,7 @@ func buildFileTree(files []engine.FileInfo) *fileNode {
 			}
 			next := dirMaps[cur][part]
 			if next == nil {
-				next = &fileNode{name: part, fileIdx: -1}
+				next = &fileNode{name: part, fileIdx: -1, parent: cur}
 				dirMaps[cur][part] = next
 				cur.children = append(cur.children, next)
 			}
@@ -101,6 +108,7 @@ func sortFileTree(n *fileNode, depth int) {
 		return strings.ToLower(a.name) < strings.ToLower(b.name)
 	})
 	for _, c := range n.children {
+		c.parent = n
 		sortFileTree(c, depth+1)
 	}
 }
@@ -137,6 +145,83 @@ const (
 	checkNone
 	checkMixed
 )
+
+func (n *fileNode) cachedCheckState() checkState {
+	total := len(n.leaves)
+	if total == 0 {
+		if n.fileIdx >= 0 {
+			total = 1
+		} else {
+			return checkNone
+		}
+	}
+	switch n.includedCount {
+	case 0:
+		return checkNone
+	case total:
+		return checkAll
+	default:
+		return checkMixed
+	}
+}
+
+func syncTreeCounts(n *fileNode, excluded map[int]bool) int {
+	if n == nil {
+		return 0
+	}
+	if n.fileIdx >= 0 {
+		if !excluded[n.fileIdx] {
+			n.includedCount = 1
+		} else {
+			n.includedCount = 0
+		}
+		n.countsValid = true
+		return n.includedCount
+	}
+	sum := 0
+	for _, c := range n.children {
+		c.parent = n
+		sum += syncTreeCounts(c, excluded)
+	}
+	n.includedCount = sum
+	n.countsValid = true
+	return sum
+}
+
+func (n *fileNode) adjustIncludedUp(delta int) {
+	if delta == 0 {
+		return
+	}
+	for cur := n; cur != nil; cur = cur.parent {
+		if cur.countsValid {
+			cur.includedCount += delta
+		}
+	}
+}
+
+func (n *fileNode) setSubtreeIncluded(include bool) {
+	if n == nil {
+		return
+	}
+	if n.fileIdx >= 0 {
+		if include {
+			n.includedCount = 1
+		} else {
+			n.includedCount = 0
+		}
+		n.countsValid = true
+		return
+	}
+	if include {
+		n.includedCount = len(n.leaves)
+	} else {
+		n.includedCount = 0
+	}
+	n.countsValid = true
+	for _, c := range n.children {
+		c.setSubtreeIncluded(include)
+	}
+}
 
 func nodeCheck(n *fileNode, excluded map[int]bool) checkState {
 	leaves := n.leaves

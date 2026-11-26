@@ -28,6 +28,9 @@ func (a *App) startCategoryMove(it downloadItem, destination config.DownloadDest
 	snapshot.Entries = slices.Clone(a.st.Entries)
 	saved := &snapshot
 	worker := &App{cfg: &cfg, eng: a.eng, st: saved, downloads: newDownloadsModel()}
+	if a.saver != nil {
+		_ = a.saver.Flush()
+	}
 	a.downloads.moving = true
 	return func() tea.Msg {
 		e := saved.Find(it.Magnet)
@@ -84,11 +87,17 @@ func (a *App) onCategoryMoved(msg categoryMovedMsg) tea.Cmd {
 		a.downloads.pathExists[msg.entry.DataPath] = true
 	}
 	a.refreshDownloadItems()
-	if err := a.st.Save(a.cfg.StatePath()); err != nil {
+	var saveErr error
+	if a.saver != nil {
+		saveErr = a.saver.SaveNow(a.st)
+	} else {
+		saveErr = a.st.Save(a.cfg.StatePath())
+	}
+	if saveErr != nil {
 		if p := a.downloads.organizationPlan; p != nil {
 			p.running = false
 		}
-		return a.showError("save failed: " + err.Error())
+		return a.showError("save failed: " + saveErr.Error())
 	}
 	if p := a.downloads.organizationPlan; p != nil && p.running {
 		if p.next < len(p.moves) {

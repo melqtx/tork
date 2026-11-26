@@ -3,10 +3,12 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"github.com/melqtx/tork/internal/provider"
 )
@@ -31,12 +33,14 @@ var (
 )
 
 var (
-	styleBrand = lipgloss.NewStyle().Bold(true).Foreground(colBrand)
-	styleTitle = lipgloss.NewStyle().Bold(true).Foreground(colBrand)
-	styleFg    = lipgloss.NewStyle().Foreground(colFg)
-	styleDim   = lipgloss.NewStyle().Foreground(colMuted)
-	styleFaint = lipgloss.NewStyle().Foreground(colFaint)
-	styleRule  = lipgloss.NewStyle().Foreground(colBorder)
+	styleBrand           = lipgloss.NewStyle().Bold(true).Foreground(colBrand)
+	styleTitle           = lipgloss.NewStyle().Bold(true).Foreground(colBrand)
+	styleFg              = lipgloss.NewStyle().Foreground(colFg)
+	styleFgBold          = lipgloss.NewStyle().Foreground(colFg).Bold(true)
+	styleDim             = lipgloss.NewStyle().Foreground(colMuted)
+	styleFaint           = lipgloss.NewStyle().Foreground(colFaint)
+	styleRule            = lipgloss.NewStyle().Foreground(colBorder)
+	styleUnknownProvider = lipgloss.NewStyle().Foreground(colMuted)
 
 	styleSelected = lipgloss.NewStyle().Background(colSel).Foreground(colFg).Bold(true)
 	styleSelBar   = lipgloss.NewStyle().Foreground(colBrand)
@@ -89,7 +93,7 @@ func providerTag(name string) string {
 	if s, ok := providerStyles[name]; ok {
 		return s.Render(name)
 	}
-	return lipgloss.NewStyle().Foreground(colMuted).Render(name)
+	return styleUnknownProvider.Render(name)
 }
 
 // providerBracket renders a provider as a small tag: [knaben].
@@ -140,9 +144,22 @@ var logoGradient = []lipgloss.TerminalColor{
 	lipgloss.AdaptiveColor{Light: "65", Dark: "65"},
 }
 
+type logoCacheEntry struct {
+	profile termenv.Profile
+	dark    bool
+	out     string
+}
+
+var cachedLogo atomic.Pointer[logoCacheEntry]
+
 // renderLogo paints torkLogo top-to-bottom, spreading the gradient evenly
-// across however many rows the wordmark has.
+// across however many rows the wordmark has. Cached per terminal color profile.
 func renderLogo() string {
+	profile := lipgloss.ColorProfile()
+	dark := lipgloss.HasDarkBackground()
+	if c := cachedLogo.Load(); c != nil && c.profile == profile && c.dark == dark {
+		return c.out
+	}
 	n := len(torkLogo)
 	lines := make([]string, n)
 	for i, l := range torkLogo {
@@ -152,7 +169,9 @@ func renderLogo() string {
 		}
 		lines[i] = lipgloss.NewStyle().Bold(true).Foreground(logoGradient[idx]).Render(l)
 	}
-	return strings.Join(lines, "\n")
+	out := strings.Join(lines, "\n")
+	cachedLogo.Store(&logoCacheEntry{profile: profile, dark: dark, out: out})
+	return out
 }
 
 func humanBytes(n int64) string {
@@ -195,11 +214,123 @@ func fmtETA(d time.Duration) string {
 	return fmt.Sprintf("%ds", s)
 }
 
+// Pre-allocated constant buffers for zero-alloc slicing of repeated glyphs.
+var (
+	spacesBuf     = strings.Repeat(" ", 256)
+	ruleBuf       = strings.Repeat("─", 256) // 3 UTF-8 bytes per rune
+	railFillBuf   = strings.Repeat("━", 256) // 3 UTF-8 bytes per rune
+	meterFillBuf  = strings.Repeat("▮", 64)  // 3 UTF-8 bytes per rune
+	meterEmptyBuf = strings.Repeat("▯", 64)  // 3 UTF-8 bytes per rune
+	sizeFillBuf   = strings.Repeat("▓", 64)  // 3 UTF-8 bytes per rune
+	sizeEmptyBuf  = strings.Repeat("░", 64)  // 3 UTF-8 bytes per rune
+)
+
+func repeatSpace(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= len(spacesBuf) {
+		return spacesBuf[:n]
+	}
+	return strings.Repeat(" ", n)
+}
+
+func repeatRule(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n*3 <= len(ruleBuf) {
+		return ruleBuf[:n*3]
+	}
+	return strings.Repeat("─", n)
+}
+
+func repeatRailFill(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n*3 <= len(railFillBuf) {
+		return railFillBuf[:n*3]
+	}
+	return strings.Repeat("━", n)
+}
+
+func repeatMeterFill(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n*3 <= len(meterFillBuf) {
+		return meterFillBuf[:n*3]
+	}
+	return strings.Repeat("▮", n)
+}
+
+func repeatMeterEmpty(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n*3 <= len(meterEmptyBuf) {
+		return meterEmptyBuf[:n*3]
+	}
+	return strings.Repeat("▯", n)
+}
+
+func repeatSizeFill(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n*3 <= len(sizeFillBuf) {
+		return sizeFillBuf[:n*3]
+	}
+	return strings.Repeat("▓", n)
+}
+
+func repeatSizeEmpty(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n*3 <= len(sizeEmptyBuf) {
+		return sizeEmptyBuf[:n*3]
+	}
+	return strings.Repeat("░", n)
+}
+
+// asciiWidth returns (len(s), true) when every byte is printable 7-bit ASCII
+// (0x20..0x7e), guaranteeing display width == len(s) with no ANSI escapes or
+// multi-cell graphemes.
+func asciiWidth(s string) (int, bool) {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b >= 0x7f {
+			return 0, false
+		}
+	}
+	return len(s), true
+}
+
+// fastWidth computes terminal display width using an O(n) zero-alloc ASCII fast
+// path before falling back to lipgloss.Width for ANSI or non-ASCII strings.
+func fastWidth(s string) int {
+	if n, ok := asciiWidth(s); ok {
+		return n
+	}
+	return lipgloss.Width(s)
+}
+
 // truncate shortens s to at most w display cells (ANSI- and wide-rune-aware),
 // ending with an ellipsis when anything was cut.
 func truncate(s string, w int) string {
 	if w <= 0 {
 		return ""
+	}
+	if n, ok := asciiWidth(s); ok {
+		if n <= w {
+			return s
+		}
+		if w == 1 {
+			return s[:1]
+		}
+		return s[:w-1] + "…"
 	}
 	if lipgloss.Width(s) <= w {
 		return s
@@ -208,4 +339,76 @@ func truncate(s string, w int) string {
 		return ansi.Truncate(s, 1, "")
 	}
 	return ansi.Truncate(s, w, "…")
+}
+
+// fitPadRight fits s into exactly w display cells (truncating with ellipsis if
+// wider, right-padding with spaces if narrower) in a single width scan.
+func fitPadRight(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if n, ok := asciiWidth(s); ok {
+		if n == w {
+			return s
+		}
+		if n < w {
+			return s + repeatSpace(w-n)
+		}
+		if w == 1 {
+			return s[:1]
+		}
+		return s[:w-1] + "…"
+	}
+	cw := lipgloss.Width(s)
+	if cw == w {
+		return s
+	}
+	if cw < w {
+		return s + repeatSpace(w-cw)
+	}
+	if w == 1 {
+		s = ansi.Truncate(s, 1, "")
+	} else {
+		s = ansi.Truncate(s, w, "…")
+	}
+	if gap := w - lipgloss.Width(s); gap > 0 {
+		return s + repeatSpace(gap)
+	}
+	return s
+}
+
+// fitPadLeft fits s into exactly w display cells (truncating with ellipsis if
+// wider, left-padding with spaces if narrower) in a single width scan.
+func fitPadLeft(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if n, ok := asciiWidth(s); ok {
+		if n == w {
+			return s
+		}
+		if n < w {
+			return repeatSpace(w-n) + s
+		}
+		if w == 1 {
+			return s[:1]
+		}
+		return s[:w-1] + "…"
+	}
+	cw := lipgloss.Width(s)
+	if cw == w {
+		return s
+	}
+	if cw < w {
+		return repeatSpace(w-cw) + s
+	}
+	if w == 1 {
+		s = ansi.Truncate(s, 1, "")
+	} else {
+		s = ansi.Truncate(s, w, "…")
+	}
+	if gap := w - lipgloss.Width(s); gap > 0 {
+		return repeatSpace(gap) + s
+	}
+	return s
 }
