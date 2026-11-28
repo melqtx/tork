@@ -190,3 +190,40 @@ func TestMaybeCheckHealthStopIsAlwaysSafeToCall(t *testing.T) {
 	stop := maybeCheckHealth(context.Background(), cfg, health.Open(cfg.HealthPath()), nil, eng, 0)
 	stop()
 }
+
+type wedgedProvider struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (wedgedProvider) Name() string { return "wedged" }
+
+func (w wedgedProvider) Search(_ context.Context, _ string, _ chan<- provider.Result) error {
+	close(w.started)
+	<-w.release
+	return nil
+}
+
+// stop() must bound its wait so a wedged HTTP provider that ignores ctx.Done()
+// cannot hang tork shutdown indefinitely.
+func TestMaybeCheckHealthStopBoundsWedgedProvider(t *testing.T) {
+	origTimeout := healthStopTimeout
+	healthStopTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { healthStopTimeout = origTimeout })
+
+	cfg, eng := testEngine(t)
+	cfg.Health.Enabled = true
+	store := health.Open(cfg.HealthPath())
+	wp := wedgedProvider{started: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(wp.release) })
+
+	stop := maybeCheckHealth(context.Background(), cfg, store, []provider.Provider{wp}, eng, 0)
+	<-wp.started
+
+	start := time.Now()
+	stop()
+	elapsed := time.Since(start)
+	if elapsed < 50*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("stop() waited %s for wedged provider; expected ~%s", elapsed, healthStopTimeout)
+	}
+}
