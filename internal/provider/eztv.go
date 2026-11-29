@@ -1,12 +1,14 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
-	"github.com/PuerkitoBio/goquery"
+	"golang.org/x/net/html"
 )
 
 type EZTV struct {
@@ -49,51 +51,216 @@ func (e *EZTV) Search(ctx context.Context, query string, out chan<- Result) erro
 	}
 	defer DrainAndClose(resp.Body)
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	rows, err := parseEZTVHTML(resp.Body, query, e.Name())
 	if err != nil {
-		return fmt.Errorf("eztv: parse html: %w", err)
+		return err
 	}
+	for _, r := range rows {
+		if err := emit(ctx, out, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	if isCloudflareChallenge(doc) {
-		return ErrBlocked
-	}
-	if doc.FindMatcher(selEZTVTable).Length() == 0 {
-		return ErrResponseFormat
-	}
+// parseEZTVHTML streams EZTV HTML search pages without building a DOM tree.
+func parseEZTVHTML(r io.Reader, query, provName string) ([]Result, error) {
+	z := html.NewTokenizer(r)
 
-	var emitErr error
-	doc.FindMatcher(selEZTVRows).EachWithBreak(func(_ int, row *goquery.Selection) bool {
-		title := strings.TrimSpace(row.FindMatcher(selEZTVEpInfo).Text())
-		magnet, _ := row.FindMatcher(selEZTVMagnet).Attr("href")
-		if title == "" || !hasMagnetPrefix(magnet) {
-			return true
+	inTitle := false
+	var titleBuf strings.Builder
+	titleDone := false
+
+	hasTable := false
+	inTable := false
+	tableNest := 0
+
+	inRow := false
+	tdIndex := -1
+	inTd := false
+	inEpInfo := false
+
+	var (
+		rowTitle  strings.Builder
+		rowMagnet string
+		cell3     strings.Builder
+		cell5     strings.Builder
+	)
+
+	var results []Result
+
+	flushRow := func() {
+		if !inRow {
+			return
+		}
+		inRow = false
+		title := strings.TrimSpace(rowTitle.String())
+		if title == "" || !hasMagnetPrefix(rowMagnet) {
+			return
 		}
 		// EZTV serves its "latest torrents" table for unknown queries; only
 		// emit rows that actually match the query.
 		if !matchesQuery(title, query) {
-			return true
+			return
 		}
-		cells := row.FindMatcher(selTd)
-		size := strings.TrimSpace(cells.Eq(3).Text())
-		hash := ExtractInfoHashHex(magnet)
-		trackers := ExtractMagnetTrackers(magnet)
-
-		r := Result{
+		size := strings.TrimSpace(cell3.String())
+		hash := ExtractInfoHashHex(rowMagnet)
+		trackers := ExtractMagnetTrackers(rowMagnet)
+		results = append(results, Result{
 			Title:          title,
 			Size:           size,
 			SizeBytes:      parseHumanSize(size),
-			Magnet:         magnet,
+			Magnet:         rowMagnet,
 			InfoHashHex:    hash,
 			CachedTrackers: trackers,
 			TrackerCount:   len(trackers),
-			Provider:       e.Name(),
+			Provider:       provName,
 			Category:       "TV",
-		}.WithSwarm(cells.Eq(5).Text(), "")
-		if err := emit(ctx, out, r); err != nil {
-			emitErr = err
-			return false
+		}.WithSwarm(cell5.String(), ""))
+	}
+
+	resetRow := func() {
+		tdIndex = -1
+		inTd = false
+		inEpInfo = false
+		rowTitle.Reset()
+		rowMagnet = ""
+		cell3.Reset()
+		cell5.Reset()
+	}
+
+	for {
+		tt := z.Next()
+		switch tt {
+		case html.ErrorToken:
+			if z.Err() == io.EOF {
+				flushRow()
+				if !hasTable {
+					return nil, ErrResponseFormat
+				}
+				return results, nil
+			}
+			return nil, fmt.Errorf("eztv: parse html: %w", z.Err())
+
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, hasAttr := z.TagName()
+			switch {
+			case !titleDone && bytes.Equal(name, []byte("title")):
+				inTitle = true
+
+			case bytes.Equal(name, []byte("table")):
+				if inTable {
+					tableNest++
+				} else if hasAttr {
+					for {
+						k, v, more := z.TagAttr()
+						if bytes.Equal(k, []byte("class")) && hasTokenClass(v, "forum_header_border") {
+							hasTable = true
+							inTable = true
+							tableNest = 1
+						}
+						if !more {
+							break
+						}
+					}
+				}
+
+			case inTable && tableNest == 1 && bytes.Equal(name, []byte("tr")):
+				flushRow()
+				matched := false
+				if hasAttr {
+					for {
+						k, v, more := z.TagAttr()
+						if (bytes.Equal(k, []byte("class")) && hasTokenClass(v, "forum_header_border")) ||
+							(bytes.Equal(k, []byte("name")) && bytes.Equal(v, []byte("hover"))) {
+							matched = true
+						}
+						if !more {
+							break
+						}
+					}
+				}
+				if matched {
+					resetRow()
+					inRow = true
+				}
+
+			case inRow && bytes.Equal(name, []byte("td")):
+				tdIndex++
+				inTd = true
+
+			case inRow && inTd && len(name) == 1 && name[0] == 'a' && hasAttr:
+				var href string
+				var isEp, isMag bool
+				for {
+					k, v, more := z.TagAttr()
+					if bytes.Equal(k, []byte("href")) {
+						href = string(v)
+					} else if bytes.Equal(k, []byte("class")) {
+						if hasTokenClass(v, "epinfo") {
+							isEp = true
+						}
+						if hasTokenClass(v, "magnet") {
+							isMag = true
+						}
+					}
+					if !more {
+						break
+					}
+				}
+				if isEp && rowTitle.Len() == 0 {
+					inEpInfo = true
+				}
+				if isMag && rowMagnet == "" {
+					rowMagnet = href
+				}
+			}
+
+		case html.TextToken:
+			txt := z.Text()
+			if inTitle && titleBuf.Len() < 128 {
+				titleBuf.Write(txt)
+			}
+			if inRow {
+				if inEpInfo {
+					rowTitle.Write(txt)
+				}
+				if inTd {
+					switch tdIndex {
+					case 3:
+						cell3.Write(txt)
+					case 5:
+						cell5.Write(txt)
+					}
+				}
+			}
+
+		case html.EndTagToken:
+			name, _ := z.TagName()
+			switch {
+			case inTitle && bytes.Equal(name, []byte("title")):
+				inTitle = false
+				titleDone = true
+				if isCloudflareTitle(titleBuf.String()) {
+					return nil, ErrBlocked
+				}
+
+			case inEpInfo && len(name) == 1 && name[0] == 'a':
+				inEpInfo = false
+
+			case inRow && bytes.Equal(name, []byte("td")):
+				inTd = false
+
+			case inRow && bytes.Equal(name, []byte("tr")):
+				flushRow()
+
+			case inTable && bytes.Equal(name, []byte("table")):
+				tableNest--
+				if tableNest == 0 {
+					flushRow()
+					inTable = false
+				}
+			}
 		}
-		return true
-	})
-	return emitErr
+	}
 }

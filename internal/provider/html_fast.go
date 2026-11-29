@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"container/list"
 	"io"
 	"strconv"
@@ -8,49 +9,55 @@ import (
 	"sync"
 	"time"
 
-	"github.com/andybalholm/cascadia"
 	"golang.org/x/net/html"
 )
 
-// Pre-compiled CSS selectors avoid re-parsing selector strings on every search
-// page and every table row.
-var (
-	selTitle = cascadia.MustCompile("title")
+// isHTMLVoidTag reports whether tag is an HTML5 void element that has no
+// closing tag even when written without a trailing slash (e.g. <img>, <br>).
+func isHTMLVoidTag(tag []byte) bool {
+	switch len(tag) {
+	case 2:
+		return bytes.Equal(tag, []byte("br")) || bytes.Equal(tag, []byte("hr"))
+	case 3:
+		return bytes.Equal(tag, []byte("img")) || bytes.Equal(tag, []byte("col")) || bytes.Equal(tag, []byte("wbr"))
+	case 4:
+		return bytes.Equal(tag, []byte("area")) || bytes.Equal(tag, []byte("base")) || bytes.Equal(tag, []byte("link")) || bytes.Equal(tag, []byte("meta"))
+	case 5:
+		return bytes.Equal(tag, []byte("embed")) || bytes.Equal(tag, []byte("input")) || bytes.Equal(tag, []byte("param")) || bytes.Equal(tag, []byte("track"))
+	case 6:
+		return bytes.Equal(tag, []byte("source"))
+	}
+	return false
+}
 
-	// Knaben selectors
-	selTable        = cascadia.MustCompile("table")
-	selTheadTh      = cascadia.MustCompile("thead th")
-	selTbody        = cascadia.MustCompile("tbody")
-	selTbodyTr      = cascadia.MustCompile("tbody tr")
-	selKnabenRow    = cascadia.MustCompile("tbody tr[data-id]")
-	selMagnetAnchor = cascadia.MustCompile(`a[href^="magnet:"]`)
-	selTd           = cascadia.MustCompile("td")
-	selBrowseAnchor = cascadia.MustCompile(`a[href^="/browse/"]`)
+// htmlAttr looks up a named attribute on the current tokenizer start tag.
+// It scans all attributes in one pass when needed via htmlAttrs.
+func hasTokenClass(classVal []byte, want string) bool {
+	if len(classVal) == 0 || want == "" {
+		return false
+	}
+	wLen := len(want)
+	i := 0
+	n := len(classVal)
+	for i < n {
+		for i < n && (classVal[i] == ' ' || classVal[i] == '\t' || classVal[i] == '\n' || classVal[i] == '\r') {
+			i++
+		}
+		start := i
+		for i < n && classVal[i] != ' ' && classVal[i] != '\t' && classVal[i] != '\n' && classVal[i] != '\r' {
+			i++
+		}
+		if i-start == wLen && string(classVal[start:i]) == want {
+			return true
+		}
+	}
+	return false
+}
 
-	// 1337x selectors
-	selX1337Table     = cascadia.MustCompile("table.table-list")
-	selX1337NoResults = cascadia.MustCompile(".box-info-detail")
-	selX1337Rows      = cascadia.MustCompile("table.table-list tbody tr")
-	selX1337NameLinks = cascadia.MustCompile("td.name a")
-	selX1337SizeCell  = cascadia.MustCompile("td.size")
-	selX1337Span      = cascadia.MustCompile("span")
-	selX1337Seeds     = cascadia.MustCompile("td.seeds")
-	selX1337Leeches   = cascadia.MustCompile("td.leeches")
-	selX1337Icon      = cascadia.MustCompile("td.coll-1 a.icon i")
-
-	// EZTV HTML selectors
-	selEZTVTable  = cascadia.MustCompile("table.forum_header_border")
-	selEZTVRows   = cascadia.MustCompile("table.forum_header_border tr.forum_header_border, table.forum_header_border tr[name=hover]")
-	selEZTVEpInfo = cascadia.MustCompile("td a.epinfo")
-	selEZTVMagnet = cascadia.MustCompile("td a.magnet")
-
-	// LimeTorrents selectors
-	selLimeTable = cascadia.MustCompile("table.table2")
-	selLimeRows  = cascadia.MustCompile("table.table2 tr")
-	selLimeLink  = cascadia.MustCompile(`div.tt-name > a[href*="-torrent-"]`)
-	selLimeSeed  = cascadia.MustCompile(".tdseed")
-	selLimeLeech = cascadia.MustCompile(".tdleech")
-)
+func isCloudflareTitle(title string) bool {
+	lower := strings.ToLower(title)
+	return strings.Contains(lower, "just a moment") || strings.Contains(lower, "attention required")
+}
 
 // ExtractMagnetFromHTML streams HTML tokens using golang.org/x/net/html and
 // stops on the very first <a> tag whose href is a valid magnet URI (carrying a
@@ -76,7 +83,7 @@ func ExtractMagnetFromHTML(r io.Reader) (magnet string, blocked bool, err error)
 			if len(name) == 1 && name[0] == 'a' && hasAttr {
 				for {
 					key, val, more := z.TagAttr()
-					if len(key) == 4 && string(key) == "href" {
+					if bytes.Equal(key, []byte("href")) {
 						href := string(val)
 						if hasMagnetPrefix(href) && ExtractInfoHashHex(href) != "" {
 							return href, false, nil
@@ -86,7 +93,7 @@ func ExtractMagnetFromHTML(r io.Reader) (magnet string, blocked bool, err error)
 						break
 					}
 				}
-			} else if !titleDone && len(name) == 5 && string(name) == "title" {
+			} else if !titleDone && bytes.Equal(name, []byte("title")) {
 				inTitle = true
 			}
 
@@ -98,11 +105,10 @@ func ExtractMagnetFromHTML(r io.Reader) (magnet string, blocked bool, err error)
 		case html.EndTagToken:
 			if inTitle {
 				name, _ := z.TagName()
-				if len(name) == 5 && string(name) == "title" {
+				if bytes.Equal(name, []byte("title")) {
 					inTitle = false
 					titleDone = true
-					lower := strings.ToLower(titleBuf.String())
-					if strings.Contains(lower, "just a moment") || strings.Contains(lower, "attention required") {
+					if isCloudflareTitle(titleBuf.String()) {
 						blocked = true
 					}
 				}

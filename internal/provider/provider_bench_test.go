@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/PuerkitoBio/goquery"
 )
 
 func BenchmarkExtractInfoHashHex(b *testing.B) {
@@ -147,20 +145,6 @@ func BenchmarkParsers(b *testing.B) {
 			m, blocked, err := ExtractMagnetFromHTML(bytes.NewReader(detailHTML))
 			if err != nil || blocked || m == "" {
 				b.Fatalf("stream extract failed: %q %v %v", m, blocked, err)
-			}
-		}
-	})
-
-	b.Run("detail_goquery_dom_baseline", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			doc, err := goquery.NewDocumentFromReader(bytes.NewReader(detailHTML))
-			if err != nil {
-				b.Fatal(err)
-			}
-			m, _ := doc.Find(`a[href^="magnet:?"]`).First().Attr("href")
-			if m == "" {
-				b.Fatal("empty magnet")
 			}
 		}
 	})

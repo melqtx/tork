@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"github.com/PuerkitoBio/goquery"
+	xhtml "golang.org/x/net/html"
 )
 
 // Knaben searches Knaben's metasearch across many indexers (The Pirate Bay,
@@ -205,75 +206,265 @@ func (k *Knaben) searchHTML(ctx context.Context, q string, out chan<- Result) er
 	}
 	defer DrainAndClose(resp.Body)
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	rows, err := parseKnabenHTML(resp.Body, k.Name())
 	if err != nil {
-		return fmt.Errorf("knaben: parse html: %w", err)
+		return err
 	}
-
-	if isCloudflareChallenge(doc) {
-		return ErrBlocked
-	}
-	// Empty searches retain this table and its headers. A login/error page
-	// without the search document is not a successful zero-result response.
-	table := doc.FindMatcher(selTable).FilterFunction(func(_ int, table *goquery.Selection) bool {
-		headers := map[string]bool{}
-		table.FindMatcher(selTheadTh).Each(func(_ int, th *goquery.Selection) {
-			headers[strings.ToLower(strings.TrimSpace(th.Text()))] = true
-		})
-		return headers["title"] && headers["size"] && headers["seeders"] && headers["leechers"] && table.FindMatcher(selTbody).Length() > 0
-	}).First()
-	if table.Length() == 0 {
-		return ErrResponseFormat
-	}
-
-	var emitErr error
-	emitted := 0
-	table.FindMatcher(selKnabenRow).EachWithBreak(func(_ int, row *goquery.Selection) bool {
-		anchor := row.FindMatcher(selMagnetAnchor).First()
-		magnet, ok := anchor.Attr("href")
-		if !ok {
-			return true
+	for _, r := range rows {
+		if err := emit(ctx, out, r); err != nil {
+			return err
 		}
-		hash := ExtractInfoHashHex(magnet)
+	}
+	return nil
+}
+
+// parseKnabenHTML streams Knaben search HTML without constructing a DOM tree.
+func parseKnabenHTML(r io.Reader, provName string) ([]Result, error) {
+	z := xhtml.NewTokenizer(r)
+
+	inTitle := false
+	var titleBuf strings.Builder
+	titleDone := false
+
+	// Track tables (handles arbitrary non-search tables before the results table).
+	tableDepth := 0
+	inThead := false
+	inTh := false
+	var thBuf strings.Builder
+	var hasHdrTitle, hasHdrSize, hasHdrSeeds, hasHdrLeeches bool
+	hasTbody := false
+	inTbody := false
+	matchedTable := false
+	tbodyTrCount := 0
+
+	// Row state for <tr data-id="..."> inside matched table's tbody.
+	inDataRow := false
+	tdIndex := -1
+	inTd := false
+	var cells [6]strings.Builder
+	var magnetHref, magnetTitle string
+	inBrowseAnchor := false
+	var browseCategory string
+	var browseBuf strings.Builder
+
+	var results []Result
+
+	flushRow := func() {
+		if !inDataRow {
+			return
+		}
+		inDataRow = false
+		if magnetHref == "" {
+			return
+		}
+		hash := ExtractInfoHashHex(magnetHref)
 		if hash == "" {
-			return true
+			return
 		}
-		tds := row.FindMatcher(selTd)
-		title := strings.TrimSpace(anchor.AttrOr("title", ""))
+		title := strings.TrimSpace(magnetTitle)
 		if title == "" {
-			title = strings.TrimSpace(tds.Eq(1).Text())
+			title = strings.TrimSpace(cells[1].String())
 		}
-		title = html.UnescapeString(title) // decode &euml; &quot; etc.
+		title = html.UnescapeString(title)
 		if title == "" {
-			return true
+			return
 		}
-		size := strings.TrimSpace(tds.Eq(2).Text())
-		uploadedAt := parseUploadTime(tds.Eq(3).Text())
-		// the first cell links the source category (/browse/<id>/1); its first
-		// anchor is the top-level label ("Movies", "XXX", "Video", …).
-		category := strings.TrimSpace(tds.First().FindMatcher(selBrowseAnchor).First().Text())
-		trackers := ExtractMagnetTrackers(magnet)
-		r := Result{
+		size := strings.TrimSpace(cells[2].String())
+		uploadedAt := parseUploadTime(cells[3].String())
+		trackers := ExtractMagnetTrackers(magnetHref)
+		results = append(results, Result{
 			Title:          title,
 			Size:           size,
 			SizeBytes:      parseHumanSize(size),
-			Magnet:         magnet,
+			Magnet:         magnetHref,
 			InfoHashHex:    hash,
 			CachedTrackers: trackers,
 			TrackerCount:   len(trackers),
 			UploadedAt:     uploadedAt,
-			Provider:       k.Name(),
-			Category:       category,
-		}.WithSwarm(tds.Eq(4).Text(), tds.Eq(5).Text())
-		if err := emit(ctx, out, r); err != nil {
-			emitErr = err
-			return false
-		}
-		emitted++
-		return true
-	})
-	if emitErr == nil && emitted == 0 && table.FindMatcher(selTbodyTr).Length() > 0 {
-		return ErrResponseFormat
+			Provider:       provName,
+			Category:       strings.TrimSpace(browseCategory),
+		}.WithSwarm(cells[4].String(), cells[5].String()))
 	}
-	return emitErr
+
+	resetRow := func() {
+		for i := range cells {
+			cells[i].Reset()
+		}
+		tdIndex = -1
+		inTd = false
+		magnetHref = ""
+		magnetTitle = ""
+		inBrowseAnchor = false
+		browseCategory = ""
+		browseBuf.Reset()
+	}
+
+	for {
+		tt := z.Next()
+		switch tt {
+		case xhtml.ErrorToken:
+			if z.Err() == io.EOF {
+				flushRow()
+				if !matchedTable {
+					return nil, ErrResponseFormat
+				}
+				if len(results) == 0 && tbodyTrCount > 0 {
+					return nil, ErrResponseFormat
+				}
+				return results, nil
+			}
+			return nil, fmt.Errorf("knaben: parse html: %w", z.Err())
+
+		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
+			name, hasAttr := z.TagName()
+			switch {
+			case !titleDone && bytes.Equal(name, []byte("title")):
+				inTitle = true
+
+			case bytes.Equal(name, []byte("table")):
+				tableDepth++
+				if tableDepth == 1 && !matchedTable {
+					hasHdrTitle, hasHdrSize, hasHdrSeeds, hasHdrLeeches = false, false, false, false
+					hasTbody = false
+					inThead = false
+					inTbody = false
+				}
+
+			case tableDepth == 1 && !matchedTable && bytes.Equal(name, []byte("thead")):
+				inThead = true
+
+			case inThead && bytes.Equal(name, []byte("th")):
+				inTh = true
+				thBuf.Reset()
+
+			case tableDepth == 1 && bytes.Equal(name, []byte("tbody")):
+				if !matchedTable {
+					hasTbody = true
+					if hasHdrTitle && hasHdrSize && hasHdrSeeds && hasHdrLeeches {
+						matchedTable = true
+						inTbody = true
+					}
+				} else if inTbody {
+					// already inside matched tbody
+				}
+
+			case inTbody && bytes.Equal(name, []byte("tr")):
+				flushRow()
+				tbodyTrCount++
+				hasDataID := false
+				if hasAttr {
+					for {
+						k, _, more := z.TagAttr()
+						if bytes.Equal(k, []byte("data-id")) {
+							hasDataID = true
+						}
+						if !more {
+							break
+						}
+					}
+				}
+				if hasDataID {
+					resetRow()
+					inDataRow = true
+				}
+
+			case inDataRow && bytes.Equal(name, []byte("td")):
+				tdIndex++
+				inTd = true
+
+			case inDataRow && inTd && len(name) == 1 && name[0] == 'a' && hasAttr:
+				var href, title string
+				for {
+					k, v, more := z.TagAttr()
+					if bytes.Equal(k, []byte("href")) {
+						href = string(v)
+					} else if bytes.Equal(k, []byte("title")) {
+						title = string(v)
+					}
+					if !more {
+						break
+					}
+				}
+				if magnetHref == "" && hasMagnetPrefix(href) {
+					magnetHref = href
+					magnetTitle = title
+				}
+				if tdIndex == 0 && browseCategory == "" && strings.HasPrefix(href, "/browse/") {
+					inBrowseAnchor = true
+					browseBuf.Reset()
+				}
+			}
+
+		case xhtml.TextToken:
+			txt := z.Text()
+			if inTitle && titleBuf.Len() < 128 {
+				titleBuf.Write(txt)
+			}
+			if inTh {
+				thBuf.Write(txt)
+			}
+			if inDataRow && inTd {
+				if tdIndex >= 0 && tdIndex < len(cells) {
+					cells[tdIndex].Write(txt)
+				}
+				if inBrowseAnchor {
+					browseBuf.Write(txt)
+				}
+			}
+
+		case xhtml.EndTagToken:
+			name, _ := z.TagName()
+			switch {
+			case inTitle && bytes.Equal(name, []byte("title")):
+				inTitle = false
+				titleDone = true
+				if isCloudflareTitle(titleBuf.String()) {
+					return nil, ErrBlocked
+				}
+
+			case inTh && bytes.Equal(name, []byte("th")):
+				inTh = false
+				switch strings.ToLower(strings.TrimSpace(thBuf.String())) {
+				case "title":
+					hasHdrTitle = true
+				case "size":
+					hasHdrSize = true
+				case "seeders":
+					hasHdrSeeds = true
+				case "leechers":
+					hasHdrLeeches = true
+				}
+
+			case inThead && bytes.Equal(name, []byte("thead")):
+				inThead = false
+				if hasTbody && hasHdrTitle && hasHdrSize && hasHdrSeeds && hasHdrLeeches {
+					matchedTable = true
+				}
+
+			case inBrowseAnchor && len(name) == 1 && name[0] == 'a':
+				inBrowseAnchor = false
+				if browseCategory == "" {
+					browseCategory = strings.TrimSpace(browseBuf.String())
+				}
+
+			case inDataRow && bytes.Equal(name, []byte("td")):
+				inTd = false
+
+			case inDataRow && bytes.Equal(name, []byte("tr")):
+				flushRow()
+
+			case inTbody && bytes.Equal(name, []byte("tbody")):
+				flushRow()
+				inTbody = false
+
+			case tableDepth > 0 && bytes.Equal(name, []byte("table")):
+				if tableDepth == 1 {
+					flushRow()
+					inThead = false
+					inTbody = false
+				}
+				tableDepth--
+			}
+		}
+	}
 }
