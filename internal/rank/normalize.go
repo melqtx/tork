@@ -421,18 +421,45 @@ func ContentKey(title string, t Tags) string {
 	return b.String()
 }
 
+// GroupKeyAndLabel computes both GroupKey and GroupLabel from an already-split
+// (content, year) pair so callers avoid running SplitTitle multiple times.
+func GroupKeyAndLabel(content, year string, t Tags) (key, label string) {
+	res := t.Resolution.String()
+	sm := seasonMarker(t)
+
+	var kb strings.Builder
+	kb.Grow(len(content) + len(year) + len(res) + len(sm) + 3)
+	kb.WriteString(content)
+	kb.WriteByte('|')
+	kb.WriteString(year)
+	kb.WriteByte('|')
+	kb.WriteString(res)
+	kb.WriteByte('|')
+	kb.WriteString(sm)
+	key = kb.String()
+
+	var lb strings.Builder
+	lb.Grow(len(content) + len(year) + len(sm) + len(res) + 6)
+	lb.WriteString(content)
+	if year != "" {
+		lb.WriteByte(' ')
+		lb.WriteString(year)
+	}
+	if sm != "" {
+		lb.WriteByte(' ')
+		lb.WriteString(sm)
+	}
+	if res != "" {
+		lb.WriteString(" · ")
+		lb.WriteString(res)
+	}
+	return key, lb.String()
+}
+
 // GroupLabel is a human-readable heading for a group: content title with the
 // year, season, and resolution appended.
 func GroupLabel(title string, t Tags) string {
-	label, year := SplitTitle(title)
-	if year != "" {
-		label += " " + year
-	}
-	if m := seasonMarker(t); m != "" {
-		label += " " + m
-	}
-	if res := t.Resolution.String(); res != "" {
-		label += " · " + res
-	}
+	content, year := SplitTitle(title)
+	_, label := GroupKeyAndLabel(content, year, t)
 	return label
 }

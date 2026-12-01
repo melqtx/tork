@@ -141,6 +141,8 @@ func Merge(keep, other Result) Result {
 func MergeAll(in []Result) []Result {
 	out := make([]Result, 0, len(in))
 	at := make(map[string]int, len(in))
+	dirtyMagnet := make(map[int]bool)
+
 	for _, r := range in {
 		hash := r.InfoHash()
 		if hash == "" {
@@ -157,12 +159,69 @@ func MergeAll(in []Result) []Result {
 			continue
 		}
 		keep, other := out[i], r
-		if betterKeeper(other, keep) {
+		swapped := betterKeeper(other, keep)
+		if swapped {
 			keep, other = other, keep
 		}
-		out[i] = Merge(keep, other)
+		merged, trackersAdded := mergeWithoutMagnetRebuild(keep, other)
+		out[i] = merged
+		if trackersAdded {
+			dirtyMagnet[i] = true
+		} else if swapped {
+			delete(dirtyMagnet, i)
+		}
+	}
+	for i := range dirtyMagnet {
+		if len(out[i].CachedTrackers) > 0 {
+			out[i].Magnet = rebuildMagnetTrackers(out[i].Magnet, out[i].CachedTrackers)
+		}
 	}
 	return out
+}
+
+func mergeWithoutMagnetRebuild(keep, other Result) (Result, bool) {
+	out := keep
+	if out.InfoHashHex == "" {
+		if h := keep.InfoHash(); h != "" {
+			out.InfoHashHex = h
+		} else {
+			out.InfoHashHex = other.InfoHash()
+		}
+	}
+	out.Observations = mergeObservations(keep, other)
+	out.Seeders, out.Leechers, out.SeedersUnknown, out.LeechersUnknown,
+		out.SeedersVerified, out.VerifiedSeeders, out.VerifiedLeechers = mergeSwarm(keep, other, out.Observations)
+
+	out.Trusted = keep.Trusted || other.Trusted
+	if out.SizeBytes <= 0 && other.SizeBytes > 0 {
+		out.SizeBytes, out.Size = other.SizeBytes, other.Size
+	}
+	if strings.TrimSpace(out.Size) == "" {
+		out.Size = other.Size
+	}
+	if out.TorrentURL == "" {
+		out.TorrentURL = other.TorrentURL
+	}
+	if !other.UploadedAt.IsZero() && (out.UploadedAt.IsZero() || other.UploadedAt.Before(out.UploadedAt)) {
+		out.UploadedAt = other.UploadedAt
+	}
+	left, right := NormalizeCategory(keep.Category), NormalizeCategory(other.Category)
+	out.CategoryConflict = keep.CategoryConflict || other.CategoryConflict || (left != "" && right != "" && left != right)
+	if out.CategoryConflict {
+		out.Category = ""
+	} else if left == "" && right != "" {
+		out.Category = other.Category
+	} else if out.Category == "" {
+		out.Category = other.Category
+	}
+	out.AlsoOn = mergedSources(keep, other)
+	if keep.InfoHash() == "" || other.InfoHash() == "" {
+		return out, false
+	}
+	merged, added := unionTrackersSinglePass(keep.Trackers(), other.Trackers())
+	out.CachedTrackers = merged
+	out.TrackerCount = len(merged)
+	return out, added
 }
 
 // keeperOwnSeeders returns the seeder count reported by r's own provider, so
