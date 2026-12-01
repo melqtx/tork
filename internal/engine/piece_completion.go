@@ -79,21 +79,23 @@ func decodePieceBitset(data []byte) (*pieceBitset, bool) {
 	if len(data) < 13 || string(data[0:4]) != bitsetMagic || data[4] != bitsetVersion {
 		return nil, false
 	}
-	knownLen := int(binary.BigEndian.Uint32(data[5:9]))
-	off := 9
-	if knownLen < 0 || off+knownLen+4 > len(data) {
+	total := uint64(len(data))
+	knownLen := uint64(binary.BigEndian.Uint32(data[5:9]))
+	const headerLen = uint64(9)
+	if knownLen > total || headerLen+knownLen+4 > total {
 		return nil, false
 	}
-	known := make([]byte, knownLen)
-	copy(known, data[off:off+knownLen])
-	off += knownLen
-	compLen := int(binary.BigEndian.Uint32(data[off : off+4]))
+	off := int(headerLen)
+	known := make([]byte, int(knownLen))
+	copy(known, data[off:off+int(knownLen)])
+	off += int(knownLen)
+	compLen := uint64(binary.BigEndian.Uint32(data[off : off+4]))
 	off += 4
-	if compLen < 0 || off+compLen != len(data) {
+	if compLen > total || uint64(off)+compLen != total {
 		return nil, false
 	}
-	comp := make([]byte, compLen)
-	copy(comp, data[off:off+compLen])
+	comp := make([]byte, int(compLen))
+	copy(comp, data[off:off+int(compLen)])
 	return &pieceBitset{known: known, complete: comp}, true
 }
 
@@ -110,6 +112,7 @@ type CachedPieceCompletion struct {
 	entries map[metainfo.Hash]*pieceBitset
 
 	flushMu   sync.Mutex
+	dirtyCh   chan struct{}
 	closeOnce sync.Once
 	closeCh   chan struct{}
 	wg        sync.WaitGroup
@@ -130,6 +133,7 @@ func NewCachedPieceCompletion(dir string, fallback storage.PieceCompletion, hasL
 		fallback:      fallback,
 		hasLegacyBolt: hasLegacyBolt && fallback != nil,
 		entries:       make(map[metainfo.Hash]*pieceBitset),
+		dirtyCh:       make(chan struct{}, 1),
 		closeCh:       make(chan struct{}),
 	}
 	c.wg.Add(1)
@@ -204,9 +208,28 @@ func (c *CachedPieceCompletion) Get(pk metainfo.PieceKey) (storage.Completion, e
 		b.setBit(&b.known, pk.Index, true)
 		b.setBit(&b.complete, pk.Index, cn.Complete)
 		b.dirty = true
+		c.signalDirty()
 	}
 	c.mu.Unlock()
 	return cn, err
+}
+
+func (c *CachedPieceCompletion) signalDirty() {
+	select {
+	case c.dirtyCh <- struct{}{}:
+	default:
+	}
+}
+
+// Delete evicts an infohash's piece completion bitset from memory and disk
+// when a torrent's data is deleted, preventing stale completion state on re-add.
+func (c *CachedPieceCompletion) Delete(ih metainfo.Hash) {
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+	c.mu.Lock()
+	delete(c.entries, ih)
+	c.mu.Unlock()
+	_ = os.Remove(c.bitsetPath(ih))
 }
 
 func (c *CachedPieceCompletion) GetRange(ih infohash.T, begin, end int) iter.Seq[storage.Completion] {
@@ -312,17 +335,25 @@ func (c *CachedPieceCompletion) Set(pk metainfo.PieceKey, complete bool) error {
 	b.setBit(&b.known, pk.Index, true)
 	b.setBit(&b.complete, pk.Index, complete)
 	b.dirty = true
+	c.signalDirty()
 	return nil
 }
 
+// flushLoop sleeps with zero wakeups while no bitsets are dirty. Once a write
+// arrives it coalesces updates for flushInterval before persisting atomically.
 func (c *CachedPieceCompletion) flushLoop() {
 	defer c.wg.Done()
-	ticker := time.NewTicker(flushInterval)
-	defer ticker.Stop()
 	for {
 		select {
-		case <-ticker.C:
-			_ = c.flush(false)
+		case <-c.dirtyCh:
+			timer := time.NewTimer(flushInterval)
+			select {
+			case <-timer.C:
+				_ = c.flush(false)
+			case <-c.closeCh:
+				timer.Stop()
+				return
+			}
 		case <-c.closeCh:
 			return
 		}
@@ -368,6 +399,7 @@ func (c *CachedPieceCompletion) flush(syncFiles bool) error {
 				b.dirty = true
 			}
 			c.mu.Unlock()
+			c.signalDirty()
 		}
 	}
 	return firstErr
@@ -381,6 +413,7 @@ func (c *CachedPieceCompletion) markDirtyAgain(items []pendingBitsetWrite) {
 		}
 	}
 	c.mu.Unlock()
+	c.signalDirty()
 }
 
 func writeAtomicFile(path string, data []byte, perm os.FileMode, doSync bool) error {

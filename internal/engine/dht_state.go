@@ -8,6 +8,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/dht/v2"
@@ -16,9 +19,10 @@ import (
 )
 
 const (
-	dhtStateFilename = "dht-nodes.json"
-	maxSavedDHTNodes = 512
-	dhtSaveInterval  = 2 * time.Minute
+	dhtStateFilename    = "dht-nodes.json"
+	maxSavedDHTNodes    = 512
+	dhtSaveInterval     = 2 * time.Minute
+	dhtWatchdogInterval = 45 * time.Second
 )
 
 type persistedDHTState struct {
@@ -63,6 +67,7 @@ func savedDHTAddrs(nodes []string, network string) []dht.Addr {
 		if err != nil || !ap.IsValid() || ap.Port() == 0 {
 			continue
 		}
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 		switch network {
 		case "udp4":
 			if !ap.Addr().Is4() {
@@ -116,24 +121,71 @@ func collectDHTState(client *torrent.Client, fallbackID [20]byte, hasFallbackID 
 			break
 		}
 	}
+	slices.Sort(nodes)
 	st.Nodes = nodes
 	return st
 }
 
-func saveDHTState(dir string, client *torrent.Client, fallbackID [20]byte, hasFallbackID bool) {
-	if dir == "" {
+func dhtNodeCount(client *torrent.Client) int {
+	if client == nil {
+		return 0
+	}
+	total := 0
+	for _, ds := range client.DhtServers() {
+		if provider, ok := ds.(interface{ Nodes() []krpc.NodeInfo }); ok {
+			total += len(provider.Nodes())
+		}
+	}
+	return total
+}
+
+func rebootstrapDHT(client *torrent.Client, wg *sync.WaitGroup, inFlight *atomic.Bool) {
+	if client == nil || inFlight == nil || !inFlight.CompareAndSwap(false, true) {
 		return
+	}
+	servers := client.DhtServers()
+	if len(servers) == 0 {
+		inFlight.Store(false)
+		return
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer inFlight.Store(false)
+		for _, ds := range servers {
+			if b, ok := ds.(interface {
+				Bootstrap() (dht.TraversalStats, error)
+			}); ok {
+				_, _ = b.Bootstrap()
+			}
+		}
+	}()
+}
+
+func saveDHTStateIfChanged(dir string, client *torrent.Client, fallbackID [20]byte, hasFallbackID bool, last []byte) []byte {
+	if dir == "" {
+		return last
 	}
 	st := collectDHTState(client, fallbackID, hasFallbackID)
 	if st.NodeID == "" && len(st.Nodes) == 0 {
-		return
+		return last
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
-		return
+		return last
+	}
+	if len(last) == len(data) && string(last) == string(data) {
+		return last
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
+		return last
 	}
-	_ = writeAtomicFile(dhtStatePath(dir), data, 0o600, false)
+	if writeAtomicFile(dhtStatePath(dir), data, 0o600, false) == nil {
+		return data
+	}
+	return last
+}
+
+func saveDHTState(dir string, client *torrent.Client, fallbackID [20]byte, hasFallbackID bool) {
+	_ = saveDHTStateIfChanged(dir, client, fallbackID, hasFallbackID, nil)
 }
