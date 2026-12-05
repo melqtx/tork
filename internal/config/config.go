@@ -86,6 +86,17 @@ type DirectConfig struct {
 	EnableChunking bool   `yaml:"enable_chunking"`
 }
 
+// RSSRuleConfig defines one automatic RSS feed watcher rule.
+type RSSRuleConfig struct {
+	Name            string `yaml:"name"`
+	URL             string `yaml:"url"`
+	Include         string `yaml:"include,omitempty"`
+	Exclude         string `yaml:"exclude,omitempty"`
+	Category        string `yaml:"category,omitempty"`
+	IntervalMinutes int    `yaml:"interval_minutes,omitempty"`
+	Enabled         *bool  `yaml:"enabled,omitempty"`
+}
+
 // Interval is the gap between automatic health checks. A missing or nonsensical
 // interval_hours falls back to the daily default rather than turning every
 // launch into a provider probe.
@@ -105,6 +116,11 @@ type Config struct {
 	PreviewBeforeDownload bool                      `yaml:"preview_before_download"`
 	HideNSFW              bool                      `yaml:"hide_nsfw"`
 	HideLinuxISOs         bool                      `yaml:"hide_linux_isos,omitempty"`
+	Player                string                    `yaml:"player,omitempty"`
+	TorrentInterface      string                    `yaml:"torrent_interface,omitempty"`
+	StorageMode           string                    `yaml:"storage_mode,omitempty"`
+	WatchDir              string                    `yaml:"watch_dir,omitempty"`
+	RSSRules              []RSSRuleConfig           `yaml:"rss_rules,omitempty"`
 	Ranking               rank.Weights              `yaml:"ranking"`
 	Autopilot             AutopilotConfig           `yaml:"autopilot"`
 	Health                HealthConfig              `yaml:"health"`
@@ -325,7 +341,7 @@ func UpdateProxyFrom(dir, raw string) (ProxyUpdate, error) {
 	if err != nil {
 		return ProxyUpdate{}, err
 	}
-	needsCredentialHardening := exists && runtime.HasCredentials() && mode&0o077 != 0
+	needsCredentialHardening := goruntime.GOOS != "windows" && exists && runtime.HasCredentials() && mode&0o077 != 0
 	if !changed && !needsCredentialHardening {
 		return result, nil
 	}
