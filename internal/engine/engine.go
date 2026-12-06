@@ -17,9 +17,11 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anacrolix/dht/v2"
+	"github.com/anacrolix/generics"
 	analog "github.com/anacrolix/log"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -156,21 +158,6 @@ func (m MetadataStatus) Summary() string {
 	return strings.Join(parts, " · ")
 }
 
-func (m MetadataStatus) SourceLabel() string {
-	switch m.Source {
-	case MetadataCache:
-		return "cached metadata"
-	case MetadataFile:
-		return "local torrent"
-	case MetadataURL:
-		return "remote torrent"
-	case MetadataPeers:
-		return "peer metadata"
-	default:
-		return ""
-	}
-}
-
 func (s Snapshot) Progress() float64 {
 	if s.Length == 0 {
 		return 0
@@ -221,16 +208,26 @@ type Engine struct {
 	storagesMu sync.RWMutex
 	storages   map[string]storage.ClientImpl
 
-	mu      sync.RWMutex
-	items   map[metainfo.Hash]*item
-	direct  map[metainfo.Hash]*directItem // plain-HTTPS downloads (see direct.go)
-	dwg     sync.WaitGroup                // running direct-download goroutines
-	mwg     sync.WaitGroup                // metadata-ready/cache goroutines
-	vwg     sync.WaitGroup                // manual verification calls
-	dhtWG   sync.WaitGroup                // periodic DHT table saver
-	pcClose func()                        // piece-completion closer
-	closeCh chan struct{}
-	closing bool
+	mu         sync.RWMutex
+	items      map[metainfo.Hash]*item
+	direct     map[metainfo.Hash]*directItem // plain-HTTPS downloads (see direct.go)
+	dwg        sync.WaitGroup                // running direct-download goroutines
+	mwg        sync.WaitGroup                // metadata-ready/cache goroutines
+	vwg        sync.WaitGroup                // manual verification calls
+	dhtWG      sync.WaitGroup                // periodic DHT table saver
+	dhtBooting atomic.Bool                   // prevents piling up offline DHT bootstraps
+	pcClose    func()                        // piece-completion closer
+	lock       *engineLock                   // advisory lock replacing mandatory BoltDB open
+	closeOnce  sync.Once
+	closeCh    chan struct{}
+	closing    bool
+
+	limitsMu    sync.Mutex
+	dlLimiter   *rate.Limiter
+	ulLimiter   *rate.Limiter
+	dlLimitBps  int64
+	ulLimitBps  int64
+	storageMode string
 
 	dhtNodeID    [20]byte
 	hasDHTNodeID bool
@@ -281,9 +278,10 @@ func transferRateBurst(limit int64) int {
 }
 
 func applyEngineDefaults(cc *torrent.ClientConfig, tuning config.TorrentTuningConfig) {
-	cc.DialRateLimiter = rate.NewLimiter(80, 100)
-	cc.HalfOpenConnsPerTorrent = 60
-	cc.TotalHalfOpenConns = 250
+	cc.DialRateLimiter = rate.NewLimiter(120, 150)
+	cc.HalfOpenConnsPerTorrent = 80
+	cc.TotalHalfOpenConns = 300
+	cc.EstablishedConnsPerTorrent = 100
 	cc.TorrentPeersHighWater = 1000
 	if tuning.PeerLowWater == 0 && tuning.PeerHighWater > 0 && tuning.PeerHighWater < 100 {
 		// Preserve library low-water (50) when user explicitly picked a smaller
@@ -291,12 +289,12 @@ func applyEngineDefaults(cc *torrent.ClientConfig, tuning config.TorrentTuningCo
 	} else {
 		cc.TorrentPeersLowWater = 100
 	}
-	cc.NominalDialTimeout = 6 * time.Second
-	cc.MinDialTimeout = 2 * time.Second
-	cc.HandshakesTimeout = 3 * time.Second
+	cc.NominalDialTimeout = 4 * time.Second
+	cc.MinDialTimeout = 1500 * time.Millisecond
+	cc.HandshakesTimeout = 2500 * time.Millisecond
 	cc.DropDuplicatePeerIds = true
 	cc.DisableWebtorrent = true
-	cc.PieceHashersPerTorrent = clampInt(runtime.NumCPU(), 4, 8)
+	cc.PieceHashersPerTorrent = clampInt(runtime.NumCPU(), 4, 16)
 	cc.MaxUnverifiedBytes = 256 << 20
 	cc.Slogger = slog.New(slog.DiscardHandler)
 }
@@ -371,27 +369,30 @@ func New(cfg *config.Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	lock, err := acquireEngineLock(cfg.PieceCompletionDir())
+	if err != nil {
+		return nil, err
+	}
+
 	dbPath := filepath.Join(cfg.PieceCompletionDir(), ".torrent.bolt.db")
 	_, statErr := os.Stat(dbPath)
 	hadLegacyBolt := statErr == nil
 
-	boltPC, err := storage.NewBoltPieceCompletion(cfg.PieceCompletionDir())
-	if err != nil {
-		if strings.Contains(err.Error(), "timeout") {
-			// a lock timeout means another instance holds the data dir - do
-			// NOT reset it, that would corrupt the running download.
-			return nil, fmt.Errorf("piece database is locked - another tork owns the transfers "+
-				"(check `tork status`; use `tork stop` before foreground/autopilot runs, or close the older foreground instance). db: %s", dbPath)
-		}
-		// otherwise the db is corrupt: preserve it and start fresh (downloads
-		// simply re-verify against data on disk).
-		_ = os.Rename(dbPath, dbPath+".corrupt")
-		hadLegacyBolt = false
+	var boltPC storage.PieceCompletion
+	if hadLegacyBolt {
 		boltPC, err = storage.NewBoltPieceCompletion(cfg.PieceCompletionDir())
 		if err != nil {
-			return nil, fmt.Errorf("open piece completion db: %w", err)
+			if strings.Contains(err.Error(), "timeout") {
+				lock.Close()
+				return nil, fmt.Errorf("piece database is locked - another tork owns the transfers "+
+					"(check `tork status`; use `tork stop` before foreground/autopilot runs, or close the older foreground instance). db: %s", dbPath)
+			}
+			// Corrupt legacy BoltDB: preserve it aside and continue with fresh bitsets.
+			_ = os.Rename(dbPath, dbPath+".corrupt")
+			hadLegacyBolt = false
+			boltPC = nil
+			fmt.Fprintf(os.Stderr, "tork: legacy piece database was corrupt; moved aside to %s.corrupt\n", dbPath)
 		}
-		fmt.Fprintf(os.Stderr, "tork: piece database was corrupt; reset it (downloads will re-verify). old file: %s.corrupt\n", dbPath)
 	}
 	pc := NewCachedPieceCompletion(cfg.PieceCompletionDir(), boltPC, hadLegacyBolt)
 
@@ -399,7 +400,8 @@ func New(cfg *config.Config) (*Engine, error) {
 	if abs, absErr := filepath.Abs(defaultDir); absErr == nil {
 		defaultDir = abs
 	}
-	defaultStorage := newDirStorage(defaultDir, pc)
+	storageMode := normalizeStorageMode(cfg.StorageMode)
+	defaultStorage := newDirStorageMode(defaultDir, pc, storageMode)
 
 	cc := torrent.NewDefaultClientConfig()
 	cc.DataDir = defaultDir
@@ -410,15 +412,46 @@ func New(cfg *config.Config) (*Engine, error) {
 	if cfg.MaxConnections > 0 {
 		cc.EstablishedConnsPerTorrent = cfg.MaxConnections
 	}
+	// Always attach dynamic rate limiters (at rate.Inf when unlimited) so live
+	// bandwidth caps can be toggled at runtime without restarting the client.
+	dlLimiter := rate.NewLimiter(rate.Inf, 8<<20)
+	ulLimiter := rate.NewLimiter(rate.Inf, 8<<20)
+	cc.DownloadRateLimiter = dlLimiter
+	cc.UploadRateLimiter = ulLimiter
 	if err := applyTorrentTuning(cc, cfg.TorrentTuning); err != nil {
 		pc.Close()
+		lock.Close()
 		return nil, err
+	}
+	// Keep our live limiter handles aligned if applyTorrentTuning set initial caps.
+	if cc.DownloadRateLimiter != nil {
+		dlLimiter = cc.DownloadRateLimiter
+	}
+	if cc.UploadRateLimiter != nil {
+		ulLimiter = cc.UploadRateLimiter
 	}
 
 	proxyRT := cfg.ProxyRuntime()
 	strictProxy := proxyRT != nil && proxyRT.Enabled()
 	torrentHTTP := torrentClient
 	directHTTP := directClient
+
+	var ifaceBind *interfaceBinding
+	if !strictProxy && strings.TrimSpace(cfg.TorrentInterface) != "" {
+		var bindErr error
+		ifaceBind, bindErr = applyInterfaceBinding(cc, cfg.TorrentInterface)
+		if bindErr != nil {
+			pc.Close()
+			lock.Close()
+			return nil, bindErr
+		}
+		if c := ifaceBind.httpClient(30*time.Second, 0); c != nil {
+			torrentHTTP = c
+		}
+		if c := ifaceBind.httpClient(0, 30*time.Second); c != nil {
+			directHTTP = c
+		}
+	}
 
 	var dhtNodeID [20]byte
 	var hasDHTNodeID bool
@@ -471,12 +504,15 @@ func New(cfg *config.Config) (*Engine, error) {
 	client, err := torrent.NewClient(cc)
 	if err != nil {
 		pc.Close()
+		lock.Close()
 		return nil, fmt.Errorf("start torrent client: %w", err)
 	}
 	if strictProxy {
 		// DisableTCP prevents a direct listener. AddDialer restores only an
 		// outbound TCP route, and Runtime routes every dial through SOCKS5.
 		client.AddDialer(proxyRT)
+	} else if ifaceBind != nil {
+		ifaceBind.bindClient(client)
 	}
 	eng := &Engine{
 		client:               client,
@@ -488,7 +524,13 @@ func New(cfg *config.Config) (*Engine, error) {
 		items:                make(map[metainfo.Hash]*item),
 		direct:               make(map[metainfo.Hash]*directItem),
 		pcClose:              func() { pc.Close() },
+		lock:                 lock,
 		closeCh:              make(chan struct{}),
+		dlLimiter:            dlLimiter,
+		ulLimiter:            ulLimiter,
+		dlLimitBps:           cfg.TorrentTuning.DownloadRateLimit,
+		ulLimitBps:           cfg.TorrentTuning.UploadRateLimit,
+		storageMode:          storageMode,
 		dhtNodeID:            dhtNodeID,
 		hasDHTNodeID:         hasDHTNodeID,
 		metaReady:            make(chan metainfo.Hash, 64),
@@ -504,22 +546,153 @@ func New(cfg *config.Config) (*Engine, error) {
 	return eng, nil
 }
 
-func newDirStorage(dir string, pc storage.PieceCompletion) storage.ClientImpl {
+func normalizeStorageMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "mmap":
+		if runtime.GOOS != "windows" && ^uint(0)>>63 == 1 {
+			return "mmap"
+		}
+		return "file"
+	default:
+		// File storage avoids pre-allocating excluded files on disk while
+		// still hitting 380+ MiB/s (~3 Gbps). Set `storage_mode: mmap` in
+		// config.yaml for peak full-torrent seedbox throughput.
+		return "file"
+	}
+}
+
+func newDirStorageMode(dir string, pc storage.PieceCompletion, mode string) storage.ClientImpl {
+	if mode == "mmap" {
+		if st := storage.NewMMapWithCompletion(dir, pc); st != nil {
+			return st
+		}
+	}
 	return storage.NewFileOpts(storage.NewFileClientOpts{
 		ClientBaseDir:   dir,
 		PieceCompletion: pc,
+		UsePartFiles:    generics.Some(false),
 		Logger:          slog.New(slog.DiscardHandler),
 	})
 }
 
+// SetLimits updates client-wide download and upload rate limits live (bytes/sec;
+// 0 = unlimited) without restarting the torrent client or dropping peers.
+func (e *Engine) SetLimits(dlBps, ulBps int64) {
+	if dlBps < 0 {
+		dlBps = 0
+	}
+	if ulBps < 0 {
+		ulBps = 0
+	}
+	e.limitsMu.Lock()
+	defer e.limitsMu.Unlock()
+	e.dlLimitBps = dlBps
+	e.ulLimitBps = ulBps
+	if e.dlLimiter != nil {
+		if dlBps == 0 {
+			e.dlLimiter.SetLimit(rate.Inf)
+			e.dlLimiter.SetBurst(8 << 20)
+		} else {
+			e.dlLimiter.SetLimit(rate.Limit(dlBps))
+			e.dlLimiter.SetBurst(transferRateBurst(dlBps))
+		}
+	}
+	if e.ulLimiter != nil {
+		if ulBps == 0 {
+			e.ulLimiter.SetLimit(rate.Inf)
+			e.ulLimiter.SetBurst(8 << 20)
+		} else {
+			e.ulLimiter.SetLimit(rate.Limit(ulBps))
+			e.ulLimiter.SetBurst(transferRateBurst(ulBps))
+		}
+	}
+}
+
+// Limits returns the current live client-wide download and upload rate limits
+// in bytes/sec (0 = unlimited).
+func (e *Engine) Limits() (dlBps, ulBps int64) {
+	e.limitsMu.Lock()
+	defer e.limitsMu.Unlock()
+	return e.dlLimitBps, e.ulLimitBps
+}
+
+// ExcludedFiles returns a copy of the excluded file indices for a live torrent.
+func (e *Engine) ExcludedFiles(h metainfo.Hash) []int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	it, ok := e.items[h]
+	if !ok || len(it.excluded) == 0 {
+		return nil
+	}
+	return append([]int(nil), it.excluded...)
+}
+
+// UpdateFileSelection changes which files are downloaded on an already-running
+// torrent in place without dropping peers or losing completed pieces.
+func (e *Engine) UpdateFileSelection(h metainfo.Hash, excluded []int) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	it, ok := e.items[h]
+	if !ok || it.t == nil {
+		return errors.New("torrent is not active")
+	}
+	if it.verifying {
+		return ErrVerificationInProgress
+	}
+	if it.t.Info() == nil {
+		return errors.New("torrent metadata is not ready yet")
+	}
+	it.excluded = append([]int(nil), excluded...)
+	it.storageReady = false
+	it.noSeedApplied = false
+	if !it.paused {
+		it.t.SetMaxEstablishedConns(e.maxTorrentConnections())
+		e.applyExclusions(it.t, it, it.excluded)
+	}
+	return nil
+}
+
+func (e *Engine) hasActiveTorrents() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, it := range e.items {
+		if !it.paused {
+			return true
+		}
+	}
+	return false
+}
+
+// dhtSaveLoop persists the DHT routing table only when it changes and
+// self-heals an empty routing table (e.g. after sleep, Wi-Fi switch, or VPN
+// reconnect) by re-bootstrapping DHT servers once active torrents need peers.
 func (e *Engine) dhtSaveLoop() {
 	defer e.dhtWG.Done()
-	ticker := time.NewTicker(dhtSaveInterval)
-	defer ticker.Stop()
+	saveTicker := time.NewTicker(dhtSaveInterval)
+	defer saveTicker.Stop()
+	watchdog := time.NewTicker(dhtWatchdogInterval)
+	defer watchdog.Stop()
+
+	var lastSaved []byte
+	emptyChecks := 0
 	for {
 		select {
-		case <-ticker.C:
-			saveDHTState(e.cfg.PieceCompletionDir(), e.client, e.dhtNodeID, e.hasDHTNodeID)
+		case <-saveTicker.C:
+			lastSaved = saveDHTStateIfChanged(e.cfg.PieceCompletionDir(), e.client, e.dhtNodeID, e.hasDHTNodeID, lastSaved)
+		case <-watchdog.C:
+			if !e.hasActiveTorrents() {
+				emptyChecks = 0
+				continue
+			}
+			if dhtNodeCount(e.client) == 0 {
+				emptyChecks++
+				if emptyChecks >= 2 {
+					rebootstrapDHT(e.client, &e.dhtWG, &e.dhtBooting)
+					emptyChecks = 0
+				}
+			} else {
+				emptyChecks = 0
+			}
 		case <-e.closeCh:
 			return
 		}
@@ -562,7 +735,7 @@ func (e *Engine) storageForDir(dir string) storage.ClientImpl {
 	if st, ok := e.storages[dir]; ok {
 		return st
 	}
-	st := newDirStorage(dir, e.pc)
+	st := newDirStorageMode(dir, e.pc, e.storageMode)
 	e.storages[dir] = st
 	return st
 }
@@ -1338,6 +1511,11 @@ func (e *Engine) Remove(h metainfo.Hash, deleteData bool) error {
 	if t != nil {
 		t.Drop()
 	}
+	if deleteData {
+		if cpc, ok := e.pc.(*CachedPieceCompletion); ok {
+			cpc.Delete(h)
+		}
+	}
 	if dataPath != "" {
 		return os.RemoveAll(dataPath)
 	}
@@ -1686,7 +1864,7 @@ func (e *Engine) snapshot(h metainfo.Hash, it *item, now time.Time) Snapshot {
 	}
 
 	t := it.t
-	s.BytesCompleted = t.BytesCompleted()
+	s.BytesCompleted = effectiveBytesCompleted(it, t)
 	s.Length = effectiveLength(it)
 	stats := t.Stats()
 	s.PeersActive = stats.ActivePeers
@@ -1775,40 +1953,65 @@ func (e *Engine) ListenPort() int { return e.client.LocalPort() }
 // completion bitsets, and stopping direct downloads (their .part files resume
 // on next start).
 func (e *Engine) Close() {
-	e.mu.Lock()
-	alreadyClosing := e.closing
-	e.closing = true
-	for _, d := range e.direct {
-		if d.cancel != nil {
-			d.cancel()
-			d.cancel = nil
+	e.closeOnce.Do(func() {
+		e.mu.Lock()
+		e.closing = true
+		for _, d := range e.direct {
+			if d.cancel != nil {
+				d.cancel()
+				d.cancel = nil
+			}
+			if d.verifyCancel != nil {
+				d.verifyCancel()
+			}
 		}
-		if d.verifyCancel != nil {
-			d.verifyCancel()
+		for _, it := range e.items {
+			if it.verifyCancel != nil {
+				it.verifyCancel()
+			}
 		}
-	}
-	for _, it := range e.items {
-		if it.verifyCancel != nil {
-			it.verifyCancel()
+		e.mu.Unlock()
+
+		if e.closeCh != nil {
+			close(e.closeCh)
 		}
-	}
-	e.mu.Unlock()
+		e.dwg.Wait()
+		e.vwg.Wait()
+		e.dhtWG.Wait()
 
-	if !alreadyClosing && e.closeCh != nil {
-		close(e.closeCh)
-	}
-	e.dwg.Wait()
-	e.vwg.Wait()
-	e.dhtWG.Wait()
+		if !e.strictProxy {
+			saveDHTState(e.cfg.PieceCompletionDir(), e.client, e.dhtNodeID, e.hasDHTNodeID)
+		}
 
-	if !e.strictProxy {
-		saveDHTState(e.cfg.PieceCompletionDir(), e.client, e.dhtNodeID, e.hasDHTNodeID)
-	}
+		e.client.Close()
+		<-e.client.Closed()
+		e.mwg.Wait()
+		e.pcClose()
+		if e.lock != nil {
+			e.lock.Close()
+		}
+	})
+}
 
-	e.client.Close()
-	<-e.client.Closed()
-	e.mwg.Wait()
-	e.pcClose()
+func effectiveBytesCompleted(it *item, t *torrent.Torrent) int64 {
+	if t == nil || t.Info() == nil {
+		return 0
+	}
+	if len(it.excluded) == 0 {
+		return t.BytesCompleted()
+	}
+	excl := make(map[int]struct{}, len(it.excluded))
+	for _, idx := range it.excluded {
+		excl[idx] = struct{}{}
+	}
+	var sum int64
+	for i, f := range t.Files() {
+		if _, skip := excl[i]; skip {
+			continue
+		}
+		sum += f.BytesCompleted()
+	}
+	return sum
 }
 
 func displayName(it *item) string {
