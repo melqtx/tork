@@ -253,15 +253,50 @@ func Control(dir, op string) (Frame, error) {
 	if err != nil {
 		return Frame{}, err
 	}
-	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	w := newWire(conn)
-	if err := w.write(request{Version: protocolVersion, Type: op}); err != nil {
+	writeErr := w.write(request{Version: protocolVersion, Type: op})
+	var frame Frame
+	var readErr error
+	if writeErr == nil {
+		readErr = w.read(&frame)
+	}
+	conn.Close()
+
+	if writeErr == nil && readErr == nil {
+		if frame.Error != "" {
+			return frame, errors.New(frame.Error)
+		}
+		return frame, nil
+	}
+
+	// If an older v1 daemon is still running (newline-delimited JSON protocol),
+	// fall back to v1 framing for control commands (`stop`/`status`) so users
+	// can cleanly stop an older background session after upgrading tork.
+	if op == "stop" || op == "status" {
+		if legacyFrame, legacyErr := controlLegacyV1(dir, op); legacyErr == nil {
+			return legacyFrame, nil
+		}
+	}
+	if writeErr != nil {
+		return Frame{}, writeErr
+	}
+	return frame, readErr
+}
+
+func controlLegacyV1(dir, op string) (Frame, error) {
+	conn, err := dial(dir)
+	if err != nil {
+		return Frame{}, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := json.NewEncoder(conn).Encode(request{Version: 1, Type: op}); err != nil {
 		return Frame{}, err
 	}
 	var frame Frame
-	if err := w.read(&frame); err != nil {
-		return frame, err
+	if err := json.NewDecoder(io.LimitReader(conn, maxMessage)).Decode(&frame); err != nil {
+		return Frame{}, err
 	}
 	if frame.Error != "" {
 		return frame, errors.New(frame.Error)
