@@ -131,3 +131,39 @@ func TestReleaseGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeUnicodeApostropheAndAmpersand(t *testing.T) {
+	cases := []struct {
+		a, b, want string
+	}{
+		{"Amélie (2001) 1080p BluRay", "Amelie 2001 1080p WEB-DL", "amelie 2001"},
+		{"Pokémon 1998 1080p", "Pokemon 1998 1080p", "pokemon 1998"},
+		{"Shōgun S01E01 1080p WEB-DL", "Shogun S01E01 1080p WEB-DL", "shogun"},
+		{"Schindler's List (1993) 1080p", "Schindlers List 1993 1080p", "schindlers list 1993"},
+		{"Schindler’s List 1993 1080p", "Schindlers List 1993 1080p", "schindlers list 1993"},
+		{"Fast & Furious 2009 1080p", "Fast and Furious 2009 1080p", "fast and furious 2009"},
+	}
+	for _, c := range cases {
+		na, nb := Normalize(c.a), Normalize(c.b)
+		if na != c.want || nb != c.want {
+			t.Errorf("Normalize(%q)=%q, Normalize(%q)=%q, want %q", c.a, na, c.b, nb, c.want)
+		}
+		if Normalize(na) != na {
+			t.Errorf("not idempotent: %q -> %q", na, Normalize(na))
+		}
+	}
+}
+
+func TestReleaseGroupAnimeBrackets(t *testing.T) {
+	cases := map[string]string{
+		"[SubsPlease] Sousou no Frieren - 28 (1080p) [ABCD1234].mkv":       "SubsPlease",
+		"[Erai-raws] Jujutsu Kaisen - 1x02 [1080p][Multiple Subtitle].mkv": "Erai-raws",
+		"[2024] Some Movie 1080p": "",
+		"[1080p] Some Movie":      "",
+	}
+	for title, want := range cases {
+		if got := ReleaseGroup(title); got != want {
+			t.Errorf("ReleaseGroup(%q) = %q, want %q", title, got, want)
+		}
+	}
+}

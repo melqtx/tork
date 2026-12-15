@@ -29,10 +29,46 @@ type Plan struct {
 	Outcome    string
 }
 
-// BuildPlan applies safety constraints before the normal deterministic
-// selector, then accounts for everything it did not choose.
+type scoredCandidate struct {
+	pick  Pick
+	match rank.QueryMatch
+}
+
+type episodeKey struct {
+	season int
+	ep     int
+}
+
+func prepareIntentQuery(in Intent) rank.PreparedQuery {
+	pq := rank.PrepareQuery(in.Query)
+	if in.WantRes != rank.ResUnknown && pq.Tags.Resolution == rank.ResUnknown {
+		pq.Tags.Resolution = in.WantRes
+	}
+	if in.WantSource != rank.SrcUnknown && pq.Tags.Source == rank.SrcUnknown {
+		pq.Tags.Source = in.WantSource
+	}
+	if in.WantCodec != "" && pq.Tags.Codec == "" {
+		pq.Tags.Codec = in.WantCodec
+	}
+	if in.Year != "" && pq.Year == "" {
+		pq.Year = in.Year
+	}
+	if in.Season > 0 && pq.Season == 0 {
+		pq.Season = in.Season
+		pq.Tags.Season = in.Season
+	}
+	if in.Episode > 0 && pq.Episode == 0 {
+		pq.Episode = in.Episode
+		pq.Tags.Episode = in.Episode
+	}
+	return pq
+}
+
+// BuildPlan applies safety constraints and query-relevance filtering before the
+// normal deterministic selector, then accounts for everything it did not choose.
 func BuildPlan(results []provider.Result, in Intent, w rank.Weights, known map[metainfo.Hash]bool) Plan {
 	plan := Plan{Rejected: map[string]int{}}
+	pq := prepareIntentQuery(in)
 	eligible := make([]provider.Result, 0, len(results))
 	for _, r := range results {
 		switch {
@@ -47,6 +83,16 @@ func BuildPlan(results []provider.Result, in Intent, w rank.Weights, known map[m
 		case resultKnown(r, known):
 			plan.Rejected["already queued"]++
 		default:
+			t := rank.Parse(r.Title)
+			if rank.IsHardFake(rank.SuspiciousReasons(r, t)) {
+				plan.Rejected["suspicious or fake release"]++
+				continue
+			}
+			_, match := rank.ScoreQuery(pq, r, t, w)
+			if match.Excluded || (len(pq.Tokens) > 0 && !match.Matched) {
+				plan.Rejected["title does not match query"]++
+				continue
+			}
 			eligible = append(eligible, r)
 		}
 	}
@@ -127,41 +173,66 @@ func normalizeCategory(s string) string {
 func Select(results []provider.Result, in Intent, w rank.Weights, known map[metainfo.Hash]bool) []Pick {
 	maxDownloads := in.Max
 	if maxDownloads <= 0 {
-		maxDownloads = 10
+		if in.AllSeasons || (in.Season > 0 && in.Episode == 0) || in.Plural {
+			maxDownloads = 10
+		} else {
+			maxDownloads = 1
+		}
 	}
 
-	// 1. score + seeder floor
-	var cands []Pick
+	pq := prepareIntentQuery(in)
+
+	// 1. Relevance-aware scoring + seeder floor + fake/off-topic rejection
+	cands := make([]scoredCandidate, 0, len(results))
 	for _, r := range results {
 		if r.Seeders < in.MinSeeders {
 			continue
 		}
 		t := rank.Parse(r.Title)
-		cands = append(cands, Pick{Result: r, Tags: t, Score: rank.Score(r, t, w)})
+		if rank.IsHardFake(rank.SuspiciousReasons(r, t)) {
+			continue
+		}
+		score, match := rank.ScoreQuery(pq, r, t, w)
+		if match.Excluded || (len(pq.Tokens) > 0 && !match.Matched) {
+			continue
+		}
+		cands = append(cands, scoredCandidate{
+			pick:  Pick{Result: r, Tags: t, Score: score},
+			match: match,
+		})
 	}
 
-	// 2. best candidate per source group (title + season + resolution)
-	best := map[string]Pick{}
+	// 2. Best candidate per source group (title + year + season/ep + resolution)
+	best := map[string]scoredCandidate{}
 	for _, c := range cands {
-		k := rank.GroupKey(c.Result.Title, c.Tags)
-		if e, ok := best[k]; !ok || c.Score > e.Score {
+		k := rank.GroupKey(c.pick.Result.Title, c.pick.Tags)
+		if e, ok := best[k]; !ok || c.pick.Score > e.pick.Score ||
+			(c.pick.Score == e.pick.Score && resultIdentity(c.pick.Result) < resultIdentity(e.pick.Result)) {
 			best[k] = c
 		}
 	}
-	groups := make([]Pick, 0, len(best))
+	groups := make([]scoredCandidate, 0, len(best))
 	for _, g := range best {
 		groups = append(groups, g)
 	}
-	sort.SliceStable(groups, func(i, j int) bool { return groups[i].Score > groups[j].Score })
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].pick.Score != groups[j].pick.Score {
+			return groups[i].pick.Score > groups[j].pick.Score
+		}
+		return resultIdentity(groups[i].pick.Result) < resultIdentity(groups[j].pick.Result)
+	})
 
-	// 3. resolution preference: within each content, drop non-matching
+	// 3. Resolution preference: within each content, drop non-matching
 	//    resolutions unless nothing matches (fallback keeps the best available)
 	if in.WantRes != rank.ResUnknown {
 		groups = preferResolution(groups, in.WantRes)
 	}
 
-	// 4. selection
+	// 4. Selection
 	sel := &selector{maxDownloads: maxDownloads, known: known}
+	if in.Episode > 0 {
+		return sel.singleEpisode(groups, in)
+	}
 	if in.AllSeasons || in.Season > 0 {
 		return sel.seasons(groups, in)
 	}
@@ -175,89 +246,165 @@ type selector struct {
 	picks        []Pick
 }
 
-func (s *selector) add(p Pick, reason string) {
+func (s *selector) add(p Pick, reason string) bool {
 	if s.usedHash == nil {
 		s.usedHash = map[metainfo.Hash]bool{}
 	}
 	if h, ok := infoHash(p.Result); ok {
 		if s.known[h] || s.usedHash[h] {
-			return
+			return false
 		}
 		s.usedHash[h] = true
 	}
 	p.Reason = reason
 	s.picks = append(s.picks, p)
+	return true
 }
 
 func (s *selector) full() bool { return len(s.picks) >= s.maxDownloads }
 
 // byContent picks the single best group per distinct content (one per movie).
-func (s *selector) byContent(groups []Pick, in Intent) []Pick {
+// For single-title non-plural queries where an exact title match exists, it
+// stops after picking the single best matching release so spin-offs and extras
+// are not downloaded alongside the requested title.
+func (s *selector) byContent(groups []scoredCandidate, in Intent) []Pick {
 	seen := map[string]bool{}
 	for _, g := range groups {
 		if s.full() {
 			break
 		}
-		ck := rank.ContentKey(g.Result.Title, g.Tags)
+		ck := rank.ContentKey(g.pick.Result.Title, g.pick.Tags)
 		if seen[ck] {
 			continue
 		}
 		seen[ck] = true
-		s.add(g, reasonFor(g, in))
+		if s.add(g.pick, reasonFor(g.pick, in)) {
+			if g.match.Exact && !in.Plural && !in.AllSeasons && in.Season == 0 {
+				break
+			}
+		}
 	}
 	return s.picks
 }
 
-// seasons covers whole series/seasons, preferring packs over episodes.
-func (s *selector) seasons(groups []Pick, in Intent) []Pick {
+// singleEpisode picks the single best release covering a requested episode
+// (preferring an explicit episode release over a full season pack).
+func (s *selector) singleEpisode(groups []scoredCandidate, in Intent) []Pick {
+	// Pass 1: exact episode (or multi-episode range containing it)
+	for _, g := range groups {
+		t := g.pick.Tags
+		if in.Season > 0 && t.Season > 0 && t.Season != in.Season {
+			continue
+		}
+		epMatch := t.Episode == in.Episode ||
+			(t.Episode > 0 && t.EpisodeEnd >= in.Episode && t.Episode <= in.Episode)
+		if epMatch && s.add(g.pick, reasonFor(g.pick, in)) {
+			return s.picks
+		}
+	}
+	// Pass 2: fallback to a season pack covering the requested season
+	if in.Season > 0 {
+		for _, g := range groups {
+			if g.pick.Tags.IsPack() && covers(g.pick.Tags, in.Season) {
+				if s.add(g.pick, reasonFor(g.pick, in)) {
+					return s.picks
+				}
+			}
+		}
+	}
+	return s.picks
+}
+
+// seasons covers whole series/seasons, preferring packs over individual episodes.
+// When no season pack exists, it collects every distinct episode (E01..En) up
+// to maxDownloads rather than stopping after a single episode.
+func (s *selector) seasons(groups []scoredCandidate, in Intent) []Pick {
 	// A complete/range pack covers everything: take the best one and stop.
 	if in.AllSeasons {
 		for _, g := range groups {
-			if g.Tags.Complete || g.Tags.SeasonEnd > 0 {
-				s.add(g, reasonFor(g, in))
-				if len(s.picks) > 0 {
+			if g.pick.Tags.Complete || g.pick.Tags.SeasonEnd > 0 {
+				if s.add(g.pick, reasonFor(g.pick, in)) {
 					return s.picks
 				}
 			}
 		}
 	}
 
-	// Otherwise, best pack (else best episode) per season.
+	// First pass: season packs
 	coveredPack := map[int]bool{}
-	// first pass: season packs
 	for _, g := range groups {
 		if s.full() {
 			return s.picks
 		}
-		if !g.Tags.IsPack() || g.Tags.Season == 0 {
+		t := g.pick.Tags
+		if !t.IsPack() || t.Season == 0 {
 			continue
 		}
-		if in.Season > 0 && !covers(g.Tags, in.Season) {
+		if in.Season > 0 && !covers(t, in.Season) {
 			continue
 		}
-		if coveredPack[g.Tags.Season] {
+		if coveredPack[t.Season] {
 			continue
 		}
-		coveredPack[g.Tags.Season] = true
-		s.add(g, reasonFor(g, in))
+		if s.add(g.pick, reasonFor(g.pick, in)) {
+			endSeason := t.Season
+			if t.SeasonEnd > endSeason {
+				endSeason = t.SeasonEnd
+			}
+			for sn := t.Season; sn <= endSeason; sn++ {
+				coveredPack[sn] = true
+			}
+		}
 	}
-	// second pass: episodes for seasons still uncovered
-	coveredEp := map[int]bool{}
+
+	// Second pass: individual (or multi-episode) releases for seasons still uncovered.
+	// Keyed by (season, episode) so every episode E01..En of an uncovered season is collected.
+	epStartIdx := len(s.picks)
+	coveredEp := map[episodeKey]bool{}
 	for _, g := range groups {
 		if s.full() {
-			return s.picks
+			break
 		}
-		if g.Tags.Season == 0 || g.Tags.IsPack() {
+		t := g.pick.Tags
+		if t.Season == 0 || t.Episode == 0 || t.IsPack() {
 			continue
 		}
-		if in.Season > 0 && g.Tags.Season != in.Season {
+		if in.Season > 0 && t.Season != in.Season {
 			continue
 		}
-		if coveredPack[g.Tags.Season] || coveredEp[g.Tags.Season] {
+		if coveredPack[t.Season] {
 			continue
 		}
-		coveredEp[g.Tags.Season] = true
-		s.add(g, reasonFor(g, in))
+		epEnd := t.Episode
+		if t.EpisodeEnd > epEnd {
+			epEnd = t.EpisodeEnd
+		}
+		allCovered := true
+		for ep := t.Episode; ep <= epEnd; ep++ {
+			if !coveredEp[episodeKey{season: t.Season, ep: ep}] {
+				allCovered = false
+				break
+			}
+		}
+		if allCovered {
+			continue
+		}
+		if s.add(g.pick, reasonFor(g.pick, in)) {
+			for ep := t.Episode; ep <= epEnd; ep++ {
+				coveredEp[episodeKey{season: t.Season, ep: ep}] = true
+			}
+		}
+	}
+
+	// Order collected individual episodes naturally by (season, episode).
+	if len(s.picks)-epStartIdx > 1 {
+		eps := s.picks[epStartIdx:]
+		sort.SliceStable(eps, func(i, j int) bool {
+			if eps[i].Tags.Season != eps[j].Tags.Season {
+				return eps[i].Tags.Season < eps[j].Tags.Season
+			}
+			return eps[i].Tags.Episode < eps[j].Tags.Episode
+		})
 	}
 	return s.picks
 }
@@ -275,17 +422,17 @@ func covers(t rank.Tags, n int) bool {
 
 // preferResolution keeps, per content, only groups matching want when at least
 // one does; otherwise the content's groups pass through untouched (fallback).
-func preferResolution(groups []Pick, want rank.Resolution) []Pick {
+func preferResolution(groups []scoredCandidate, want rank.Resolution) []scoredCandidate {
 	hasMatch := map[string]bool{}
 	for _, g := range groups {
-		if g.Tags.Resolution == want {
-			hasMatch[rank.ContentKey(g.Result.Title, g.Tags)] = true
+		if g.pick.Tags.Resolution == want {
+			hasMatch[rank.ContentKey(g.pick.Result.Title, g.pick.Tags)] = true
 		}
 	}
 	out := groups[:0]
 	for _, g := range groups {
-		ck := rank.ContentKey(g.Result.Title, g.Tags)
-		if hasMatch[ck] && g.Tags.Resolution != want {
+		ck := rank.ContentKey(g.pick.Result.Title, g.pick.Tags)
+		if hasMatch[ck] && g.pick.Tags.Resolution != want {
 			continue
 		}
 		out = append(out, g)

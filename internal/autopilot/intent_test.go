@@ -16,9 +16,18 @@ func TestParseIntent(t *testing.T) {
 	}{
 		{"download all breaking bad seasons 1080p", "breaking bad", rank.Res1080, true, 0},
 		{"inception 2010 2160p", "inception 2010", rank.Res2160, false, 0},
-		{"the office season 3", "office", rank.ResUnknown, false, 3},
+		{"the office season 3", "the office", rank.ResUnknown, false, 3},
 		{"get severance complete 4k", "severance", rank.Res2160, true, 0},
 		{"attack on titan", "attack on titan", rank.ResUnknown, false, 0},
+		// Titles containing filler-like words must NEVER be mangled.
+		{"Get Out", "Get Out", rank.ResUnknown, false, 0},
+		{"Get Out 2017 1080p", "Get Out 2017", rank.Res1080, false, 0},
+		{"Need for Speed", "Need for Speed", rank.ResUnknown, false, 0},
+		{"The Last of Us", "The Last of Us", rank.ResUnknown, false, 0},
+		{"Full Metal Jacket", "Full Metal Jacket", rank.ResUnknown, false, 0},
+		{"All Quiet on the Western Front", "All Quiet on the Western Front", rank.ResUnknown, false, 0},
+		{"please download for me The Last of Us season 1 1080p", "The Last of Us", rank.Res1080, false, 1},
+		{"get me Get Out 2017 1080p", "Get Out 2017", rank.Res1080, false, 0},
 	}
 	for _, c := range cases {
 		in := ParseIntent(c.raw)
@@ -58,5 +67,26 @@ func TestParseSizeLimit(t *testing.T) {
 	}
 	if _, err := ParseSizeLimit("999999999999999TB"); err == nil {
 		t.Fatal("ParseSizeLimit accepted an overflowing size")
+	}
+}
+
+func TestParseIntentExtractsEpisodeYearSourceCodec(t *testing.T) {
+	in := ParseIntent("download severance s02e05 1080p web-dl x265")
+	if in.Query != "severance" {
+		t.Errorf("Query = %q, want severance", in.Query)
+	}
+	if in.Season != 2 || in.Episode != 5 {
+		t.Errorf("Season=%d Episode=%d, want 2/5", in.Season, in.Episode)
+	}
+	if in.WantRes != rank.Res1080 || in.WantSource != rank.SrcWebDL || in.WantCodec != "x265" {
+		t.Errorf("Res=%v Source=%v Codec=%q", in.WantRes, in.WantSource, in.WantCodec)
+	}
+	if in.Plural {
+		t.Error("single episode request should not set Plural")
+	}
+
+	in2 := ParseIntent("inception 2010 2160p bluray av1")
+	if in2.Year != "2010" || in2.WantSource != rank.SrcBluRay || in2.WantCodec != "av1" || in2.WantRes != rank.Res2160 {
+		t.Errorf("unexpected intent: %+v", in2)
 	}
 }
