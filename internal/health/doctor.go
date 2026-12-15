@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/melqtx/tork/internal/config"
@@ -103,20 +104,65 @@ func runDoctor(ctx context.Context, cfg *config.Config, providers []provider.Pro
 		add("config", StatusOK, "%s", cfg.ConfigPath())
 	}
 	rep.Checks = append(rep.Checks, checkProxy(cfg))
+
+	var (
+		egressCheck   Check
+		downloadCheck Check
+		stateCheck    Check
+		cacheCheck    Check
+		engineCheck   Check
+		providerProbe []ProviderProbe
+		wg            sync.WaitGroup
+	)
+
 	if egressProbe != nil {
-		rep.Checks = append(rep.Checks, checkProxyEgress(ctx, cfg, egressProbe))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			egressCheck = checkProxyEgress(ctx, cfg, egressProbe)
+		}()
 	}
-	rep.Checks = append(rep.Checks, checkDownloadDir(cfg))
-	rep.Checks = append(rep.Checks, checkState(cfg))
-	rep.Checks = append(rep.Checks, checkMetadataCache(cfg))
-	rep.Checks = append(rep.Checks, checkEngine(cfg, engineProbe))
+
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		downloadCheck = checkDownloadDir(cfg)
+	}()
+	go func() {
+		defer wg.Done()
+		stateCheck = checkState(cfg)
+	}()
+	go func() {
+		defer wg.Done()
+		cacheCheck = checkMetadataCache(cfg)
+	}()
+	go func() {
+		defer wg.Done()
+		engineCheck = checkEngine(cfg, engineProbe)
+	}()
+
+	runProviders := cfg.ProxyError() == nil && len(providers) > 0
+	if runProviders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			providerProbe = ProbeProviders(ctx, providers, cfg.SearchTimeout())
+		}()
+	}
+
+	wg.Wait()
+
+	if egressProbe != nil {
+		rep.Checks = append(rep.Checks, egressCheck)
+	}
+	rep.Checks = append(rep.Checks, downloadCheck, stateCheck, cacheCheck, engineCheck)
 
 	if cfg.ProxyError() != nil {
 		add("providers", StatusWarn, "not checked; proxy config is invalid")
 	} else if len(providers) == 0 {
 		add("providers", StatusFail, "none enabled - searching will return nothing")
 	} else {
-		rep.Probe = ProbeProviders(ctx, providers, cfg.SearchTimeout())
+		rep.Probe = providerProbe
 		for _, p := range rep.Probe {
 			rep.Checks = append(rep.Checks, providerCheck(p))
 		}

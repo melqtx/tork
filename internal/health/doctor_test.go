@@ -456,3 +456,64 @@ func TestFormatReportAligns(t *testing.T) {
 		t.Errorf("details are not aligned:\n%s", out)
 	}
 }
+
+type slowProvider struct {
+	name  string
+	delay time.Duration
+}
+
+func (p slowProvider) Name() string { return p.name }
+func (p slowProvider) Search(ctx context.Context, _ string, out chan<- provider.Result) error {
+	select {
+	case <-time.After(p.delay):
+		out <- provider.Result{Title: "ok"}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRunDoctorRunsIndependentProbesConcurrentlyInOrder(t *testing.T) {
+	dir := t.TempDir()
+	downloads := filepath.Join(dir, "downloads")
+	if err := os.MkdirAll(downloads, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("download_dir: "+downloads+"\nproxy:\n  socks5: socks5://127.0.0.1:9050\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadReadOnlyFrom(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const delay = 120 * time.Millisecond
+	start := time.Now()
+	rep := RunDoctorWithEgressProbe(
+		context.Background(),
+		cfg,
+		[]provider.Provider{slowProvider{name: "slow-prov", delay: delay}},
+		OpenReadOnly(cfg.HealthPath()),
+		func(*config.Config) (int, error) {
+			time.Sleep(delay)
+			return 51413, nil
+		},
+		func(context.Context, *config.Config) (proxy.Egress, error) {
+			time.Sleep(delay)
+			return proxy.Egress{IP: "1.2.3.4", IsTor: true}, nil
+		},
+	)
+	elapsed := time.Since(start)
+	if elapsed >= 2*delay+60*time.Millisecond {
+		t.Fatalf("doctor probes ran serially: elapsed=%v, want < %v", elapsed, 2*delay+60*time.Millisecond)
+	}
+	wantOrder := []string{"config", "proxy", "proxy egress", "download dir", "state", "metadata cache", "engine", "slow-prov", "health history"}
+	if len(rep.Checks) != len(wantOrder) {
+		t.Fatalf("got %d checks (%+v), want %d", len(rep.Checks), rep.Checks, len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if rep.Checks[i].Name != want {
+			t.Errorf("check[%d] = %q, want %q", i, rep.Checks[i].Name, want)
+		}
+	}
+}

@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -431,7 +432,7 @@ func mappingKey(node *yaml.Node, key string) int {
 	return -1
 }
 
-func writeYAMLAtomic(path string, doc *yaml.Node, mode os.FileMode) (err error) {
+func writeYAMLAtomic(path string, v any, mode os.FileMode) (err error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".config.yaml-*")
 	if err != nil {
@@ -449,7 +450,7 @@ func writeYAMLAtomic(path string, doc *yaml.Node, mode os.FileMode) (err error) 
 	}
 	enc := yaml.NewEncoder(tmp)
 	enc.SetIndent(2)
-	if err := enc.Encode(doc); err != nil {
+	if err := enc.Encode(v); err != nil {
 		_ = enc.Close()
 		_ = tmp.Close()
 		return err
@@ -471,7 +472,6 @@ func writeYAMLAtomic(path string, doc *yaml.Node, mode os.FileMode) (err error) 
 // LoadFrom is Load with an explicit base dir (used by tests).
 func LoadFrom(dir string) (*Config, error) {
 	cfg := Default(dir)
-	defaults := Default(dir)
 	path := cfg.ConfigPath()
 
 	data, err := os.ReadFile(path)
@@ -480,31 +480,27 @@ func LoadFrom(dir string) (*Config, error) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
 		}
-		out, merr := yaml.Marshal(cfg)
-		if merr != nil {
-			return nil, merr
-		}
-		if werr := os.WriteFile(path, out, 0o644); werr != nil {
+		if werr := writeYAMLAtomic(path, cfg, 0o644); werr != nil {
 			return nil, werr
 		}
 	case err != nil:
 		return nil, err
 	default:
+		defaultProvs := maps.Clone(cfg.Providers)
 		cfg.Organization.Enabled = false
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			// Corrupt config must never stop the app from starting: preserve
 			// the bad file, regenerate defaults, and carry on.
 			_ = os.Rename(path, path+".bak")
 			cfg = Default(dir)
-			if out, merr := yaml.Marshal(cfg); merr == nil {
-				_ = os.WriteFile(path, out, 0o644)
-			}
+			_ = writeYAMLAtomic(path, cfg, 0o644)
 			fmt.Fprintf(os.Stderr, "tork: %s was invalid YAML; backed up to %s.bak and reset to defaults\n", path, path)
+		} else {
+			mergeProviderDefaults(cfg, defaultProvs)
 		}
 	}
 
 	cfg.dir = dir
-	mergeProviderDefaults(cfg, defaults)
 	cfg.DownloadDir = expandHome(cfg.DownloadDir)
 	if err := cfg.Organization.Validate(); err != nil {
 		return nil, err
@@ -526,7 +522,6 @@ func LoadFrom(dir string) (*Config, error) {
 // reported to the caller instead of being backed up and replaced.
 func LoadReadOnlyFrom(dir string) (*Config, error) {
 	cfg := Default(dir)
-	defaults := Default(dir)
 	path := cfg.ConfigPath()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -535,12 +530,13 @@ func LoadReadOnlyFrom(dir string) (*Config, error) {
 		}
 		return nil, err
 	}
+	defaultProvs := maps.Clone(cfg.Providers)
 	cfg.Organization.Enabled = false
 	if err := yaml.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("read %s: invalid YAML", path)
 	}
 	cfg.dir = dir
-	mergeProviderDefaults(cfg, defaults)
+	mergeProviderDefaults(cfg, defaultProvs)
 	cfg.DownloadDir = expandHome(cfg.DownloadDir)
 	if err := cfg.Organization.Validate(); err != nil {
 		return nil, err
@@ -591,12 +587,12 @@ func (c *Config) secureProxyCredentials() error {
 	return nil
 }
 
-func mergeProviderDefaults(cfg, defaults *Config) {
+func mergeProviderDefaults(cfg *Config, defaults map[string]ProviderConfig) {
 	if cfg.Providers == nil {
-		cfg.Providers = defaults.Providers
+		cfg.Providers = defaults
 		return
 	}
-	for name, p := range defaults.Providers {
+	for name, p := range defaults {
 		if _, ok := cfg.Providers[name]; !ok {
 			cfg.Providers[name] = p
 		}
