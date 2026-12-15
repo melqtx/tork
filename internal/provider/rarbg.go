@@ -14,6 +14,7 @@ import (
 type RARBG struct {
 	client *http.Client
 	bases  []string
+	pool   *MirrorPool
 }
 
 func NewRARBG(client *http.Client, bases ...string) *RARBG {
@@ -23,7 +24,16 @@ func NewRARBG(client *http.Client, bases ...string) *RARBG {
 	if len(bases) == 0 {
 		bases = []string{"https://therarbg.to", "https://therarbg.com"}
 	}
-	return &RARBG{client: client, bases: bases}
+	clean := make([]string, 0, len(bases))
+	for _, b := range bases {
+		if b = strings.TrimRight(strings.TrimSpace(b), "/"); b != "" {
+			clean = append(clean, b)
+		}
+	}
+	if len(clean) == 0 {
+		clean = []string{"https://therarbg.to", "https://therarbg.com"}
+	}
+	return &RARBG{client: client, bases: clean, pool: NewMirrorPool("therarbg")}
 }
 func (*RARBG) Name() string { return "therarbg" }
 
@@ -48,52 +58,57 @@ func (p *RARBG) Search(ctx context.Context, query string, out chan<- Result) err
 	if query == "" {
 		return nil
 	}
-	var lastErr error
-	for _, base := range p.bases {
-		u := strings.TrimRight(base, "/") + "/get-posts/order:-se:keywords:" + url.PathEscape(query) + ":paginate_by:100:format:json/"
-		resp, err := fetch(ctx, p.client, u)
+	path := "/get-posts/order:-se:keywords:" + url.PathEscape(query) + ":paginate_by:100:format:json/"
+	results, _, err := RaceMirrors(ctx, p.pool, p.bases, func(reqCtx context.Context, base string) ([]Result, error) {
+		u := strings.TrimRight(base, "/") + path
+		resp, err := fetch(reqCtx, p.client, u)
 		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue
+			return nil, err
 		}
+		defer DrainAndClose(resp.Body)
+
 		var body struct {
 			Results *[]rarbgItem `json:"results"`
 		}
-		err = json.NewDecoder(resp.Body).Decode(&body)
-		resp.Body.Close()
-		if err != nil || body.Results == nil {
-			lastErr = ErrResponseFormat
-			continue
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Results == nil {
+			return nil, ErrResponseFormat
 		}
-		emitted := 0
+		rows := make([]Result, 0, len(*body.Results))
 		for _, item := range *body.Results {
 			if strings.TrimSpace(item.Title) == "" {
 				continue
 			}
-			magnet := BuildMagnet(item.Hash, item.Title, DefaultTrackers)
-			if (Result{Magnet: magnet}).InfoHash() == "" || strings.EqualFold(item.Hash, strings.Repeat("0", 40)) {
+			hash := NormalizeInfoHashHex(strings.TrimSpace(item.Hash))
+			if hash == "" {
 				continue
 			}
-			r := Result{Title: item.Title, Category: item.Category, Magnet: magnet, SizeBytes: max(0, item.Size), Provider: p.Name()}.WithSwarm(string(item.Seeders), string(item.Leechers))
+			r := Result{
+				Title:          item.Title,
+				Category:       item.Category,
+				Magnet:         BuildMagnet(hash, item.Title, DefaultTrackers),
+				InfoHashHex:    hash,
+				CachedTrackers: DefaultTrackers,
+				TrackerCount:   len(DefaultTrackers),
+				SizeBytes:      max(0, item.Size),
+				Provider:       p.Name(),
+			}.WithSwarm(string(item.Seeders), string(item.Leechers))
 			if r.SizeBytes > 0 {
 				r.Size = humanSize(r.SizeBytes)
 			}
-			if err := emit(ctx, out, r); err != nil {
-				return err
-			}
-			emitted++
+			rows = append(rows, r)
 		}
-		if len(*body.Results) > 0 && emitted == 0 {
-			lastErr = ErrResponseFormat
-			continue
+		if len(*body.Results) > 0 && len(rows) == 0 {
+			return nil, ErrResponseFormat
 		}
-		return nil
+		return rows, nil
+	})
+	if err != nil {
+		return err
 	}
-	if lastErr == nil {
-		return ErrResponseFormat
+	for _, r := range results {
+		if err := emit(ctx, out, r); err != nil {
+			return err
+		}
 	}
-	return lastErr
+	return nil
 }

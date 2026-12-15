@@ -5,30 +5,162 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 )
 
 var eztvTech = regexp.MustCompile(`(?i)(?:^|[ ._-]+)(?:s\d{1,2}(?:e\d{1,3})?|\d{1,2}x\d{1,3}|(?:2160|1080|720|576|480)p|web[ ._-]?(?:dl|rip)|hdtv|blu[ ._-]?ray|x26[45]|hevc)\b.*$`)
 var eztvYear = regexp.MustCompile(`\s((?:19|20)\d{2})$`)
 var eztvIMDb = regexp.MustCompile(`(?i)^tt(\d{7,10})$`)
 
+const tvmazeCacheTTL = 24 * time.Hour
+
+type tvmazeCacheEntry struct {
+	IDs       []string  `json:"ids"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+type tvmazeStore struct {
+	mu       sync.Mutex
+	loaded   bool
+	entries  map[string]tvmazeCacheEntry
+	saveOnce *time.Timer
+}
+
+var sharedTVMazeCache = &tvmazeStore{}
+
+func (s *tvmazeStore) diskPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".tork", "tvmaze_cache.json")
+}
+
+func (s *tvmazeStore) ensureLoadedLocked() {
+	if s.loaded {
+		return
+	}
+	s.loaded = true
+	s.entries = make(map[string]tvmazeCacheEntry, 64)
+	p := s.diskPath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var disk map[string]tvmazeCacheEntry
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return
+	}
+	now := time.Now()
+	for k, v := range disk {
+		if now.Before(v.ExpiresAt) {
+			s.entries[k] = v
+		}
+	}
+}
+
+func (s *tvmazeStore) get(key string) ([]string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	ent, ok := s.entries[key]
+	if !ok || !time.Now().Before(ent.ExpiresAt) {
+		if ok {
+			delete(s.entries, key)
+		}
+		return nil, false
+	}
+	return append([]string(nil), ent.IDs...), true
+}
+
+func (s *tvmazeStore) put(lookupBase, key string, ids []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	if len(s.entries) >= 512 {
+		now := time.Now()
+		for k, v := range s.entries {
+			if !now.Before(v.ExpiresAt) {
+				delete(s.entries, k)
+			}
+		}
+	}
+	s.entries[key] = tvmazeCacheEntry{
+		IDs:       append([]string(nil), ids...),
+		ExpiresAt: time.Now().Add(tvmazeCacheTTL),
+	}
+	if !isLoopbackURL(lookupBase) {
+		s.scheduleSaveLocked()
+	}
+}
+
+func (s *tvmazeStore) scheduleSaveLocked() {
+	if s.diskPath() == "" {
+		return
+	}
+	if s.saveOnce != nil {
+		s.saveOnce.Reset(2 * time.Second)
+		return
+	}
+	s.saveOnce = time.AfterFunc(2*time.Second, func() { s.flush() })
+}
+
+func (s *tvmazeStore) flush() {
+	s.mu.Lock()
+	p := s.diskPath()
+	if p == "" || !s.loaded {
+		s.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	snap := make(map[string]tvmazeCacheEntry, len(s.entries))
+	for k, v := range s.entries {
+		if !strings.Contains(k, "127.0.0.1") && !strings.Contains(k, "localhost") && !strings.Contains(k, "[::1]") && now.Before(v.ExpiresAt) {
+			snap[k] = v
+		}
+	}
+	s.mu.Unlock()
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p)
+}
+
 type eztvAPIResponse struct {
 	Count    *int `json:"torrents_count"`
 	Torrents []struct {
-		Hash     string    `json:"hash"`
-		Title    string    `json:"title"`
-		Filename string    `json:"filename"`
-		Magnet   string    `json:"magnet_url"`
-		Size     apiNumber `json:"size_bytes"`
-		Seeds    apiNumber `json:"seeds"`
-		Peers    apiNumber `json:"peers"`
+		Hash             string    `json:"hash"`
+		Title            string    `json:"title"`
+		Filename         string    `json:"filename"`
+		Magnet           string    `json:"magnet_url"`
+		Size             apiNumber `json:"size_bytes"`
+		Seeds            apiNumber `json:"seeds"`
+		Peers            apiNumber `json:"peers"`
+		DateReleasedUnix apiNumber `json:"date_released_unix"`
 	} `json:"torrents"`
 }
 
 // EZTV's API accepts IMDb IDs, not text search. Resolve the requested show
-// first, then filter its own releases; never present an unrelated latest feed
-// as the answer to a title search. Browse/quality-only searches use latest rows.
+// first (cached in-memory + optional disk TTL cache), then fan out IMDb IDs
+// concurrently and filter their releases. Page 2 is only fetched when page 1
+// yields fewer than 10 matches.
 func (e *EZTV) searchAPI(ctx context.Context, query string, out chan<- Result) error {
 	query = strings.TrimSpace(query)
 	filter := query
@@ -51,34 +183,82 @@ func (e *EZTV) searchAPI(ctx context.Context, query string, out chan<- Result) e
 			return err
 		}
 		if len(ids) == 0 {
-			// Verify the source itself before reporting a healthy empty result.
-			_, _, err = e.apiPage(ctx, "", 1, 1)
-			return err
+			// No TVmaze show matched: avoid redundant empty-hit probe to EZTV.
+			return nil
 		}
 	}
 	if len(ids) == 0 {
 		ids = []string{""}
 	}
-	seen := map[string]bool{}
-	for _, id := range ids {
+
+	var (
+		seenMu sync.Mutex
+		seen   = make(map[string]struct{}, 64)
+	)
+	fetchID := func(fetchCtx context.Context, id string) error {
+		matched := 0
 		for page := 1; page <= 2; page++ {
-			rows, total, err := e.apiPage(ctx, id, page, 100)
+			rows, total, err := e.apiPage(fetchCtx, id, page, 100)
 			if err != nil {
 				return err
 			}
 			for _, r := range rows {
-				if !eztvMatchesQuery(r.Title, filter) || seen[r.InfoHash()] {
+				if !eztvMatchesQuery(r.Title, filter) {
 					continue
 				}
-				seen[r.InfoHash()] = true
-				if err := emit(ctx, out, r); err != nil {
+				h := r.InfoHash()
+				seenMu.Lock()
+				_, dup := seen[h]
+				if !dup {
+					seen[h] = struct{}{}
+				}
+				seenMu.Unlock()
+				if dup {
+					continue
+				}
+				if err := emit(fetchCtx, out, r); err != nil {
 					return err
 				}
+				matched++
 			}
-			if id == "" || page*100 >= total {
+			// Only fetch page 2 when page 1 had fewer than 10 matches and more pages exist.
+			if id == "" || page*100 >= total || matched >= 10 {
 				break
 			}
 		}
+		return nil
+	}
+
+	if len(ids) == 1 {
+		return fetchID(ctx, ids[0])
+	}
+
+	// Fan out all resolved IMDb IDs concurrently.
+	errs := make([]error, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(idx int, imdbID string) {
+			defer wg.Done()
+			errs[idx] = fetchID(ctx, imdbID)
+		}(i, id)
+	}
+	wg.Wait()
+
+	var firstErr error
+	allFailed := true
+	for _, err := range errs {
+		if err == nil {
+			allFailed = false
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if allFailed {
+		return firstErr
 	}
 	return nil
 }
@@ -89,11 +269,17 @@ func eztvMatchesQuery(title, query string) bool {
 }
 
 func (e *EZTV) lookupShows(ctx context.Context, name, year string) ([]string, error) {
+	cacheKey := e.lookupBase + "|" + strings.ToLower(name) + "|" + year
+	if ids, ok := sharedTVMazeCache.get(cacheKey); ok {
+		return ids, nil
+	}
+
 	resp, err := fetch(ctx, e.client, e.lookupBase+"/search/shows?q="+url.QueryEscape(name))
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer DrainAndClose(resp.Body)
+
 	var shows []struct {
 		Show struct {
 			Name      string `json:"name"`
@@ -126,6 +312,7 @@ func (e *EZTV) lookupShows(ctx context.Context, name, year string) ([]string, er
 			break
 		}
 	}
+	sharedTVMazeCache.put(e.lookupBase, cacheKey, ids)
 	return ids, nil
 }
 
@@ -138,7 +325,8 @@ func (e *EZTV) apiPage(ctx context.Context, id string, page, limit int) ([]Resul
 	if err != nil {
 		return nil, 0, err
 	}
-	defer resp.Body.Close()
+	defer DrainAndClose(resp.Body)
+
 	var body eztvAPIResponse
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return nil, 0, ErrResponseFormat
@@ -149,21 +337,41 @@ func (e *EZTV) apiPage(ctx context.Context, id string, page, limit int) ([]Resul
 	if *body.Count > 0 && len(body.Torrents) == 0 {
 		return nil, 0, ErrResponseFormat
 	}
-	var rows []Result
+	rows := make([]Result, 0, len(body.Torrents))
 	for _, t := range body.Torrents {
 		title := strings.TrimSpace(t.Title)
 		if title == "" {
 			title = strings.TrimSpace(t.Filename)
 		}
-		magnet := t.Magnet
-		if (Result{Magnet: magnet}).InfoHash() == "" {
-			magnet = BuildMagnet(t.Hash, title, DefaultTrackers)
-		}
-		if title == "" || (Result{Magnet: magnet}).InfoHash() == "" {
+		if title == "" {
 			continue
 		}
+		magnet := strings.TrimSpace(t.Magnet)
+		hash := ExtractInfoHashHex(magnet)
+		var trackers []string
+		if hash == "" {
+			hash = NormalizeInfoHashHex(strings.TrimSpace(t.Hash))
+			if hash == "" {
+				continue
+			}
+			magnet = BuildMagnet(hash, title, DefaultTrackers)
+			trackers = DefaultTrackers
+		} else {
+			trackers = ExtractMagnetTrackers(magnet)
+		}
 		size := int64Default(string(t.Size))
-		rows = append(rows, Result{Title: title, Magnet: magnet, Size: humanSize(size), SizeBytes: size, Seeders: atoiDefault(string(t.Seeds)), Leechers: atoiDefault(string(t.Peers)), Provider: e.Name(), Category: "TV"}.WithSwarm(string(t.Seeds), string(t.Peers)))
+		rows = append(rows, Result{
+			Title:          title,
+			Magnet:         magnet,
+			InfoHashHex:    hash,
+			CachedTrackers: trackers,
+			TrackerCount:   len(trackers),
+			Size:           humanSize(size),
+			SizeBytes:      size,
+			UploadedAt:     parseUploadTime(string(t.DateReleasedUnix)),
+			Provider:       e.Name(),
+			Category:       "TV",
+		}.WithSwarm(string(t.Seeds), string(t.Peers)))
 	}
 	if len(body.Torrents) > 0 && len(rows) == 0 {
 		return nil, 0, ErrResponseFormat

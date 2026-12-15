@@ -26,9 +26,9 @@ func TestRSSChecksValidateProtocolAndUsableItems(t *testing.T) {
 		{"empty feed", feedXML(""), nil, 0},
 		{"auth", `<error code="100" description="secret"/>`, ErrFeedAuth, 0},
 		{"api error", `<error code="201" description="secret"/>`, ErrFeedAPI, 0},
-		{"torrent only", feedXML(`<item><title>Ubuntu</title><enclosure url="https://example.org/file.torrent"/></item>`), ErrFeedUnsupported, 0},
+		{"torrent only untyped", feedXML(`<item><title>Ubuntu</title><enclosure url="https://example.org/file.torrent"/></item>`), ErrFeedUnsupported, 0},
 		{"invalid hash", feedXML(`<item><title>Ubuntu</title><torznab:attr name="infohash" value="not-a-hash"/></item>`), ErrFeedUnsupported, 0},
-		{"partial", feedXML(supportedRSSItem + `<item><title>Unsupported</title></item>`), ErrFeedUnsupported, 1},
+		{"partial", feedXML(supportedRSSItem + `<item><title>Unsupported</title></item>`), nil, 1},
 		{"extra document", feedXML("") + `<html/>`, ErrFeedFormat, 0},
 		{"valid comment", feedXML(supportedRSSItem) + `<!-- footer -->`, nil, 1},
 	} {
@@ -80,5 +80,40 @@ func TestRSSTemplatePreservesPercentEscapes(t *testing.T) {
 	got := renderSearchURL("https://example.org/?key=a%2Bb&q=%s", "ubuntu & linux")
 	if got != "https://example.org/?key=a%2Bb&q=ubuntu+%26+linux" {
 		t.Fatal("template corrupted an escaped key")
+	}
+}
+
+func TestRSSTorznabTorrentEnclosureAndPubDate(t *testing.T) {
+	body := feedXML(`
+		<item>
+			<title>Ubuntu.24.04.ISO</title>
+			<pubDate>Fri, 22 Mar 2024 17:31:22 +0000</pubDate>
+			<enclosure url="https://tracker.example/dl/123.torrent" length="2147483648" type="application/x-bittorrent"/>
+			<torznab:attr name="seeders" value="42"/>
+			<torznab:attr name="leechers" value="5"/>
+		</item>
+		<item>
+			<title>Unusable item without link</title>
+		</item>
+	`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	p := NewTorznab(srv.Client(), "prowlarr", srv.URL, "key")
+	rows := collect(t, p, "ubuntu")
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	r := rows[0]
+	if r.TorrentURL != "https://tracker.example/dl/123.torrent" {
+		t.Errorf("TorrentURL = %q", r.TorrentURL)
+	}
+	if r.UploadedAt.IsZero() || r.UploadedAt.Year() != 2024 {
+		t.Errorf("UploadedAt = %v, want 2024-03-22", r.UploadedAt)
+	}
+	if r.SizeBytes != 2147483648 || r.Seeders != 42 || r.Leechers != 5 {
+		t.Errorf("unexpected metadata: %+v", r)
 	}
 }

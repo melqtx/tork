@@ -53,6 +53,7 @@ type rssItem struct {
 	Title      string         `xml:"title"`
 	Link       string         `xml:"link"`
 	GUID       string         `xml:"guid"`
+	PubDate    string         `xml:"pubDate"`
 	Category   string         `xml:"category"`
 	Enclosures []rssEnclosure `xml:"enclosure"`
 	Attrs      []rssAttr      `xml:"attr"`
@@ -60,6 +61,7 @@ type rssItem struct {
 
 type rssEnclosure struct {
 	URL    string `xml:"url,attr"`
+	Type   string `xml:"type,attr"`
 	Length string `xml:"length,attr"`
 }
 
@@ -106,7 +108,7 @@ func (r *RSS) Search(ctx context.Context, query string, out chan<- Result) error
 		}
 		return errors.New("feed request failed")
 	}
-	defer resp.Body.Close()
+	defer DrainAndClose(resp.Body)
 
 	var feed rssFeed
 	decoder := xml.NewDecoder(resp.Body)
@@ -142,6 +144,7 @@ func (r *RSS) Search(ctx context.Context, query string, out chan<- Result) error
 		}
 		return ErrFeedFormat
 	}
+	emitted := 0
 	unsupported := false
 	for _, it := range feed.Channel.Items {
 		res, ok := r.resultFromItem(it)
@@ -152,8 +155,9 @@ func (r *RSS) Search(ctx context.Context, query string, out chan<- Result) error
 		if err := emit(ctx, out, res); err != nil {
 			return err
 		}
+		emitted++
 	}
-	if unsupported {
+	if emitted == 0 && unsupported {
 		return ErrFeedUnsupported
 	}
 	return nil
@@ -180,14 +184,27 @@ func (r *RSS) resultFromItem(it rssItem) (Result, bool) {
 	if magnet == "" {
 		magnet = attrs.first("magneturl", "magnet")
 	}
-	if magnet == "" {
-		if hash := attrs.first("infohash", "info_hash", "hash"); hash != "" {
-			// A custom source's hash alone does not authorize announcing it to
-			// public trackers. Preserve source-supplied trackers instead.
-			magnet = BuildMagnet(hash, title, nil)
+	hash := ExtractInfoHashHex(magnet)
+	var trackers []string
+	if hash != "" {
+		trackers = ExtractMagnetTrackers(magnet)
+		if trackers == nil {
+			trackers = []string{}
+		}
+	} else {
+		magnet = ""
+		if rawHash := attrs.first("infohash", "info_hash", "hash"); rawHash != "" {
+			if norm := NormalizeInfoHashHex(rawHash); norm != "" {
+				// A custom source's hash alone does not authorize announcing it to
+				// public trackers. Preserve source-supplied trackers instead.
+				hash = norm
+				magnet = BuildMagnet(hash, title, nil)
+				trackers = []string{}
+			}
 		}
 	}
-	if (Result{Magnet: magnet}).InfoHash() == "" {
+	torrentURL := firstTorrentEnclosureURL(it.Enclosures)
+	if hash == "" && torrentURL == "" {
 		return Result{}, false
 	}
 
@@ -201,14 +218,18 @@ func (r *RSS) resultFromItem(it rssItem) (Result, bool) {
 	}
 
 	return Result{
-		Title:     title,
-		Size:      size,
-		SizeBytes: sizeBytes,
-
-		Magnet:   magnet,
-		Provider: r.name,
-		Trusted:  attrs.bool("trusted", "verified"),
-		Category: rssCategory(it, attrs),
+		Title:          title,
+		Size:           size,
+		SizeBytes:      sizeBytes,
+		Magnet:         magnet,
+		InfoHashHex:    hash,
+		CachedTrackers: trackers,
+		TrackerCount:   len(trackers),
+		TorrentURL:     torrentURL,
+		UploadedAt:     parseUploadTime(it.PubDate),
+		Provider:       r.name,
+		Trusted:        attrs.bool("trusted", "verified"),
+		Category:       rssCategory(it, attrs),
 	}.WithSwarm(attrs.first("seeders", "seeds"), attrs.first("leechers", "peers")), true
 }
 
@@ -241,21 +262,33 @@ func rssCategory(it rssItem, attrs rssAttrs) string {
 }
 
 func firstMagnet(it rssItem) string {
-	for _, s := range append([]string{it.Link, it.GUID}, enclosureURLs(it.Enclosures)...) {
-		s = strings.TrimSpace(s)
-		if strings.HasPrefix(s, "magnet:?") {
+	if s := strings.TrimSpace(it.Link); hasMagnetPrefix(s) {
+		return s
+	}
+	if s := strings.TrimSpace(it.GUID); hasMagnetPrefix(s) {
+		return s
+	}
+	for _, e := range it.Enclosures {
+		if s := strings.TrimSpace(e.URL); hasMagnetPrefix(s) {
 			return s
 		}
 	}
 	return ""
 }
 
-func enclosureURLs(enclosures []rssEnclosure) []string {
-	out := make([]string, 0, len(enclosures))
+// firstTorrentEnclosureURL captures a standard Torznab/Prowlarr/Jackett
+// <enclosure type="application/x-bittorrent" url="https://..."/> link.
+func firstTorrentEnclosureURL(enclosures []rssEnclosure) string {
 	for _, e := range enclosures {
-		out = append(out, e.URL)
+		if !strings.EqualFold(strings.TrimSpace(e.Type), "application/x-bittorrent") {
+			continue
+		}
+		u := strings.TrimSpace(e.URL)
+		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+			return u
+		}
 	}
-	return out
+	return ""
 }
 
 func firstEnclosureLength(enclosures []rssEnclosure) int64 {

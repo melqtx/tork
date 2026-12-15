@@ -7,11 +7,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 )
 
-// ytsMirrors are YTS domains tried in order. yts.mx is often DNS-blocked by
-// ISPs, so the alternates matter for reliability.
+// ytsMirrors are YTS domains tried via hedged MirrorPool. yts.mx is often
+// DNS-blocked by ISPs, so the alternates matter for reliability.
 var ytsMirrors = []string{
 	"https://yts.mx",
 	"https://yts.rs",
@@ -19,12 +18,44 @@ var ytsMirrors = []string{
 	"https://yts.am",
 }
 
+// ytsTechTags are release/encoding tokens stripped from YTS query_term because
+// YTS matches movie titles only and returns 0 hits when tech tags are included.
+var ytsTechTags = map[string]struct{}{
+	"2160p": {}, "1080p": {}, "720p": {}, "480p": {},
+	"4k": {}, "uhd": {},
+	"x265": {}, "x264": {}, "h265": {}, "h264": {}, "hevc": {}, "avc": {},
+	"bluray": {}, "blu-ray": {}, "brrip": {}, "bdrip": {}, "remux": {},
+	"web-dl": {}, "webdl": {}, "webrip": {},
+	"hdr": {}, "hdr10": {}, "hdr10+": {}, "dv": {},
+	"atmos": {}, "dts": {}, "aac": {}, "10bit": {},
+}
+
+// cleanYTSQuery strips colons and common video/codec release tags so queries
+// like "Dune: Part Two 2160p REMUX x265 HDR" match YTS movie titles.
+func cleanYTSQuery(raw string) string {
+	noColons := strings.ReplaceAll(raw, ":", " ")
+	fields := strings.Fields(noColons)
+	if len(fields) == 0 {
+		return ""
+	}
+	kept := make([]string, 0, len(fields))
+	for _, f := range fields {
+		norm := strings.ToLower(strings.Trim(f, "[]()._-"))
+		if _, drop := ytsTechTags[norm]; drop {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	if len(kept) == 0 {
+		return strings.Join(fields, " ")
+	}
+	return strings.Join(kept, " ")
+}
+
 type YTS struct {
 	client *http.Client
 	bases  []string
-
-	mu     sync.Mutex
-	active string // first mirror that worked this session
+	pool   *MirrorPool
 }
 
 func NewYTS(client *http.Client, base string) *YTS {
@@ -40,24 +71,13 @@ func NewYTS(client *http.Client, base string) *YTS {
 			bases = append(bases, b)
 		}
 	}
-	return &YTS{client: client, bases: bases}
+	return &YTS{client: client, bases: bases, pool: NewMirrorPool("yts")}
 }
 
 func (y *YTS) Name() string { return "yts" }
 
 func (y *YTS) orderedBases() []string {
-	y.mu.Lock()
-	defer y.mu.Unlock()
-	if y.active == "" {
-		return y.bases
-	}
-	out := []string{y.active}
-	for _, b := range y.bases {
-		if b != y.active {
-			out = append(out, b)
-		}
-	}
-	return out
+	return y.pool.Ordered(y.bases)
 }
 
 type ytsResponse struct {
@@ -67,86 +87,81 @@ type ytsResponse struct {
 		Movies     []struct {
 			TitleLong string `json:"title_long"`
 			Torrents  []struct {
-				Hash      string    `json:"hash"`
-				Quality   string    `json:"quality"`
-				Size      string    `json:"size"`
-				SizeBytes int64     `json:"size_bytes"`
-				Seeds     apiNumber `json:"seeds"`
-				Peers     apiNumber `json:"peers"`
+				Hash             string    `json:"hash"`
+				Quality          string    `json:"quality"`
+				Size             string    `json:"size"`
+				SizeBytes        int64     `json:"size_bytes"`
+				Seeds            apiNumber `json:"seeds"`
+				Peers            apiNumber `json:"peers"`
+				DateUploadedUnix apiNumber `json:"date_uploaded_unix"`
 			} `json:"torrents"`
 		} `json:"movies"`
 	} `json:"data"`
 }
 
 func (y *YTS) Search(ctx context.Context, query string, out chan<- Result) error {
-	var lastErr error
-	for _, base := range y.orderedBases() {
-		u := fmt.Sprintf("%s/api/v2/list_movies.json?query_term=%s&limit=50", base, url.QueryEscape(query))
-		resp, err := fetch(ctx, y.client, u)
+	cleaned := cleanYTSQuery(query)
+	escaped := url.QueryEscape(cleaned)
+
+	results, _, err := RaceMirrors(ctx, y.pool, y.bases, func(reqCtx context.Context, base string) ([]Result, error) {
+		u := fmt.Sprintf("%s/api/v2/list_movies.json?query_term=%s&limit=50", base, escaped)
+		resp, err := fetch(reqCtx, y.client, u)
 		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue // try the next mirror
+			return nil, err
 		}
-		err = y.emitResults(ctx, resp, out)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue
-		}
-		y.mu.Lock()
-		y.active = base
-		y.mu.Unlock()
-		return nil
+		defer DrainAndClose(resp.Body)
+		return y.parseResponse(resp)
+	})
+	if err != nil {
+		return err
 	}
-	return lastErr
+	for _, r := range results {
+		if err := emit(ctx, out, r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (y *YTS) emitResults(ctx context.Context, resp *http.Response, out chan<- Result) error {
+func (y *YTS) parseResponse(resp *http.Response) ([]Result, error) {
 	var body ytsResponse
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return fmt.Errorf("yts: decode: %w", err)
+		return nil, fmt.Errorf("yts: decode: %w", err)
 	}
 	if body.Status != "ok" || body.Data == nil || body.Data.MovieCount == nil || *body.Data.MovieCount < 0 {
-		return ErrResponseFormat
+		return nil, ErrResponseFormat
 	}
 	if *body.Data.MovieCount > 0 && len(body.Data.Movies) == 0 {
-		return ErrResponseFormat
+		return nil, ErrResponseFormat
 	}
-	emitted := 0
+	results := make([]Result, 0, len(body.Data.Movies)*2)
 	for _, m := range body.Data.Movies {
+		if strings.TrimSpace(m.TitleLong) == "" {
+			continue
+		}
 		for _, t := range m.Torrents {
-			if strings.TrimSpace(m.TitleLong) == "" {
+			hash := NormalizeInfoHashHex(strings.TrimSpace(t.Hash))
+			if hash == "" {
 				continue
 			}
 			title := m.TitleLong + " [" + t.Quality + "]"
-			magnet := BuildMagnet(t.Hash, title, DefaultTrackers)
-			if (Result{Magnet: magnet}).InfoHash() == "" || strings.EqualFold(t.Hash, strings.Repeat("0", 40)) {
-				continue
-			}
-			r := Result{
-				Title:     title,
-				Size:      t.Size,
-				SizeBytes: t.SizeBytes,
-
-				Magnet:   magnet,
-				Provider: y.Name(),
-				Category: "Movies",
-				Trusted:  true, // YTS serves only its own verified encodes
-			}.WithSwarm(string(t.Seeds), string(t.Peers))
-			if err := emit(ctx, out, r); err != nil {
-				return err
-			}
-			emitted++
+			results = append(results, Result{
+				Title:          title,
+				Size:           t.Size,
+				SizeBytes:      t.SizeBytes,
+				Magnet:         BuildMagnet(hash, title, DefaultTrackers),
+				InfoHashHex:    hash,
+				CachedTrackers: DefaultTrackers,
+				TrackerCount:   len(DefaultTrackers),
+				UploadedAt:     parseUploadTime(string(t.DateUploadedUnix)),
+				Provider:       y.Name(),
+				Category:       "Movies",
+				Trusted:        true, // YTS serves only its own verified encodes
+			}.WithSwarm(string(t.Seeds), string(t.Peers)))
 		}
 	}
-	if *body.Data.MovieCount > 0 && emitted == 0 {
-		return ErrResponseFormat
+	if *body.Data.MovieCount > 0 && len(results) == 0 {
+		return nil, ErrResponseFormat
 	}
-	return nil
+	return results, nil
 }
