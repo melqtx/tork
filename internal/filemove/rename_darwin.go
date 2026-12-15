@@ -1,7 +1,15 @@
 package filemove
 
-import "golang.org/x/sys/unix"
+import (
+	"errors"
 
-func Rename(old, next string) error {
+	"golang.org/x/sys/unix"
+)
+
+func renameNoReplace(old, next string) error {
 	return unix.RenamexNp(old, next, unix.RENAME_EXCL)
+}
+
+func isCrossDevice(err error) bool {
+	return errors.Is(err, unix.EXDEV)
 }

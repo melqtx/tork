@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -419,6 +420,46 @@ var DefaultClient = &http.Client{
 	},
 }
 
+const resolveCacheTTL = 15 * time.Minute
+
+type resolveCacheKey struct {
+	id        string
+	indexURL  string
+	direct    bool
+	sumSuffix string
+	sumFile   string
+	match     string
+	prefer    string
+}
+
+type cachedImage struct {
+	img     Image
+	expires time.Time
+}
+
+var (
+	resolveCacheMu sync.RWMutex
+	resolveCache   = make(map[resolveCacheKey]cachedImage)
+)
+
+func cacheKeyForDistro(d Distro) resolveCacheKey {
+	return resolveCacheKey{
+		id:        d.ID,
+		indexURL:  d.IndexURL,
+		direct:    d.Direct,
+		sumSuffix: d.SumSuffix,
+		sumFile:   d.SumFile,
+		match:     strings.Join(d.Match, "\x00"),
+		prefer:    strings.Join(d.Prefer, "\x00"),
+	}
+}
+
+func clearResolveCache() {
+	resolveCacheMu.Lock()
+	clear(resolveCache)
+	resolveCacheMu.Unlock()
+}
+
 // Resolve fetches the distro's current official image with the default client.
 func Resolve(ctx context.Context, d Distro) (Image, error) {
 	return ResolveWithClient(ctx, d, nil)
@@ -427,16 +468,37 @@ func Resolve(ctx context.Context, d Distro) (Image, error) {
 // ResolveWithClient fetches the distro's current official image with client.
 // A nil client preserves Resolve's default client behavior.
 func ResolveWithClient(ctx context.Context, d Distro, client *http.Client) (Image, error) {
+	key := cacheKeyForDistro(d)
+	now := time.Now()
+	resolveCacheMu.RLock()
+	if cached, ok := resolveCache[key]; ok && now.Before(cached.expires) {
+		resolveCacheMu.RUnlock()
+		return cached.img, nil
+	}
+	resolveCacheMu.RUnlock()
+
 	if client == nil {
 		client = DefaultClient
 	}
-	if d.resolve != nil {
-		return d.resolve(ctx, client, d)
+	var (
+		img Image
+		err error
+	)
+	switch {
+	case d.resolve != nil:
+		img, err = d.resolve(ctx, client, d)
+	case d.Direct:
+		img, err = resolveDirect(ctx, client, d)
+	default:
+		img, err = resolveGeneric(ctx, client, d)
 	}
-	if d.Direct {
-		return resolveDirect(ctx, client, d)
+	if err != nil {
+		return Image{}, err
 	}
-	return resolveGeneric(ctx, client, d)
+	resolveCacheMu.Lock()
+	resolveCache[key] = cachedImage{img: img, expires: time.Now().Add(resolveCacheTTL)}
+	resolveCacheMu.Unlock()
+	return img, nil
 }
 
 func resolveGeneric(ctx context.Context, c *http.Client, d Distro) (Image, error) {
@@ -662,7 +724,8 @@ func resolveCdimageFlavor(ctx context.Context, c *http.Client, d Distro) (Image,
 // resolveUbuntuFlavor scans IndexURL for LTS version directories and, newest
 // first, looks for a matching torrent under <ver>/<subPath>. Falling back to
 // the previous LTS lets pre-release dirs (e.g. an empty 26.04/) exist without
-// breaking resolution.
+// breaking resolution. Candidate version pages are fetched in parallel so an
+// empty pre-release directory does not add a full sequential RTT.
 func resolveUbuntuFlavor(ctx context.Context, c *http.Client, d Distro, subPath string) (Image, error) {
 	index, err := fetchBytes(ctx, c, d.IndexURL)
 	if err != nil {
@@ -673,8 +736,56 @@ func resolveUbuntuFlavor(ctx context.Context, c *http.Client, d Distro, subPath 
 		return Image{}, fmt.Errorf("%s: no LTS release found on %s", d.Name, d.IndexURL)
 	}
 	pick := Distro{ID: d.ID, Name: d.Name, Match: d.Match, Prefer: d.Prefer}
+
+	type verResult struct {
+		idx int
+		img Image
+		err error
+	}
+	// Cap concurrent probes to the newest 4 LTS directories at a time.
+	probeCount := min(len(versions), 4)
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan verResult, probeCount)
+	for i := range probeCount {
+		ver := versions[i]
+		go func(idx int, ver string) {
+			dirURL := d.IndexURL + ver + "/" + subPath
+			page, err := fetchBytes(probeCtx, c, dirURL)
+			if err != nil {
+				results <- verResult{idx: idx, err: err}
+				return
+			}
+			img, err := selectBest(pick, parseCandidates(dirURL, page))
+			if err != nil {
+				results <- verResult{idx: idx, err: fmt.Errorf("%s %s: %w", d.Name, ver, err)}
+				return
+			}
+			results <- verResult{idx: idx, img: img}
+		}(i, ver)
+	}
+
+	done := make([]bool, probeCount)
+	imgs := make([]Image, probeCount)
+	errs := make([]error, probeCount)
+	nextCheck := 0
 	var lastErr error
-	for _, ver := range versions {
+	for received := 0; received < probeCount; received++ {
+		res := <-results
+		done[res.idx] = true
+		imgs[res.idx] = res.img
+		errs[res.idx] = res.err
+		for nextCheck < probeCount && done[nextCheck] {
+			if errs[nextCheck] == nil {
+				cancel()
+				return imgs[nextCheck], nil
+			}
+			lastErr = errs[nextCheck]
+			nextCheck++
+		}
+	}
+	// Fallback if all 4 newest LTS directories failed and older ones exist.
+	for _, ver := range versions[probeCount:] {
 		dirURL := d.IndexURL + ver + "/" + subPath
 		page, err := fetchBytes(ctx, c, dirURL)
 		if err != nil {
