@@ -44,13 +44,16 @@ func (a *App) showToast(text string, tone toastTone, dwell time.Duration) tea.Cm
 	return clearToastCmd(a.toast.gen, dwell)
 }
 
+var (
+	styleToastOK   = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colBrand).Padding(0, 2)
+	styleToastWarn = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colAmber).Padding(0, 2)
+)
+
 func toastBox(t toastState) string {
-	color, textStyle := colBrand, styleOK
 	if t.tone == toastWarn {
-		color, textStyle = colAmber, styleBest
+		return styleToastWarn.Render(styleBest.Render(t.text))
 	}
-	box := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(color).Padding(0, 2)
-	return box.Render(textStyle.Render(t.text))
+	return styleToastOK.Render(styleOK.Render(t.text))
 }
 
 // queuedToast names what just started, so a download that no longer yanks the

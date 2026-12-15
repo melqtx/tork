@@ -159,7 +159,7 @@ func (a *App) updateResultSources(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return a, a.showError("source settings changed · open Sources to check the current configuration")
 	case "q":
-		return a, tea.Quit
+		return a, a.quit()
 	}
 	return a, nil
 }

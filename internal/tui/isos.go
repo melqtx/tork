@@ -109,7 +109,7 @@ func (a *App) updateISOs(msg tea.Msg) (tea.Model, tea.Cmd) {
 	rows := a.isoScreenRows()
 	switch key.String() {
 	case "q":
-		return a, tea.Quit
+		return a, a.quit()
 	case "esc":
 		return a, a.navigate(screenSearch)
 	case "up", "k":

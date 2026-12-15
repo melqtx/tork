@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -21,17 +20,28 @@ type sourceReading struct {
 	unverified bool // saved settings differ from the last checked endpoint
 }
 
+type cachedSourceRow struct {
+	source        sources.Source
+	invalid       bool
+	healthReading sourceReading
+	hasHealth     bool
+}
+
 type sourcesModel struct {
-	catalog   *sourceCatalog
-	editor    *sourceEditor
-	editorSeq uint64
-	removing  string
-	win       listWindow
-	saving    string
-	checking  map[string]bool
-	checkSeq  uint64
-	checks    map[string]uint64
-	readings  map[string]sourceReading
+	catalog         *sourceCatalog
+	editor          *sourceEditor
+	editorSeq       uint64
+	removing        string
+	win             listWindow
+	saving          string
+	checking        map[string]bool
+	checkSeq        uint64
+	checks          map[string]uint64
+	readings        map[string]sourceReading
+	cachedRows      []cachedSourceRow
+	cacheValid      bool
+	cachedCfg       *config.Config
+	cachedProvCount int
 }
 
 type sourceSavedMsg struct {
@@ -60,6 +70,56 @@ func (a *App) ensureSources() {
 	if a.sources.readings == nil {
 		a.sources.readings = make(map[string]sourceReading)
 	}
+}
+
+func (a *App) invalidateSourceCache() {
+	a.sources.cacheValid = false
+}
+
+func (a *App) ensureSourceCache() []cachedSourceRow {
+	provCount := 0
+	if a.cfg != nil {
+		provCount = len(a.cfg.Providers)
+	}
+	if a.sources.cacheValid && a.sources.cachedCfg == a.cfg && a.sources.cachedProvCount == provCount {
+		return a.sources.cachedRows
+	}
+	list := sources.List(a.cfg)
+	var healthLatest map[string]sourceReading
+	if a.health != nil {
+		snapshots := a.health.Log().Snapshots
+		if len(snapshots) > 0 {
+			healthLatest = make(map[string]sourceReading, len(list))
+			for i := len(snapshots) - 1; i >= 0; i-- {
+				for _, p := range snapshots[i].Providers {
+					if _, exists := healthLatest[p.Name]; !exists {
+						healthLatest[p.Name] = sourceReading{probe: p, at: snapshots[i].At}
+					}
+				}
+			}
+		}
+	}
+	var client = a.cfg.ProxyHTTPClient()
+	rows := a.sources.cachedRows[:0]
+	for _, s := range list {
+		_, err := sources.Build(s.ID, s.Config, client)
+		var hr sourceReading
+		hasH := false
+		if healthLatest != nil {
+			hr, hasH = healthLatest[s.RuntimeName]
+		}
+		rows = append(rows, cachedSourceRow{
+			source:        s,
+			invalid:       err != nil,
+			healthReading: hr,
+			hasHealth:     hasH,
+		})
+	}
+	a.sources.cachedRows = rows
+	a.sources.cacheValid = true
+	a.sources.cachedCfg = a.cfg
+	a.sources.cachedProvCount = provCount
+	return a.sources.cachedRows
 }
 
 // Opening Sources checks enabled indexes without blocking navigation. Recent
@@ -213,6 +273,7 @@ func (a *App) checkSource(s sources.Source) tea.Cmd {
 	p, err := sources.Build(s.ID, s.Config, a.cfg.ProxyHTTPClient())
 	if err != nil {
 		a.sources.readings[s.ID] = sourceReading{invalid: true, at: time.Now()}
+		a.invalidateSourceCache()
 		return a.showError("cannot check source: " + err.Error())
 	}
 	a.sources.checking[s.ID] = true
@@ -223,8 +284,9 @@ func (a *App) checkSource(s sources.Source) tea.Cmd {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	baseCtx := a.lifecycleCtx()
 	return func() tea.Msg {
-		probes := health.ProbeProviders(context.Background(), []provider.Provider{p}, timeout)
+		probes := health.ProbeProviders(baseCtx, []provider.Provider{p}, timeout)
 		return sourceCheckedMsg{generation: generation, id: s.ID, reading: sourceReading{probe: probes[0], at: time.Now()}}
 	}
 }
@@ -240,6 +302,7 @@ func (a *App) onSourceSaved(msg sourceSavedMsg) tea.Cmd {
 	p := a.cfg.Providers[msg.id]
 	p.Enabled = msg.enabled
 	a.cfg.Providers[msg.id] = p
+	a.invalidateSourceCache()
 	// Keep the current search's provider objects, including cached mirrors and
 	// lazy resolvers. Only the next search uses this new list.
 	a.nextAgg = a.agg.WithProviders(sources.Enabled(a.cfg))
@@ -276,6 +339,7 @@ func (a *App) onSourceChecked(msg sourceCheckedMsg) {
 	// Never retain a raw network error: URL query strings may contain API keys.
 	msg.reading.probe.Err = sourceFailure(msg.reading.probe)
 	a.sources.readings[msg.id] = msg.reading
+	a.invalidateSourceCache()
 	// An explicit probe bypasses search cooldowns. Its result controls the next
 	// search pipeline, without modifying saved choices or current search rows.
 	for _, s := range sources.List(a.cfg) {
@@ -317,18 +381,27 @@ func sourceFailure(p health.ProviderProbe) string {
 	}
 }
 
-func (a *App) sourceStatus(s sources.Source) string {
+func (a *App) cachedSourceReading(row cachedSourceRow) (sourceReading, bool) {
+	if reading, ok := a.sources.readings[row.source.ID]; ok {
+		return reading, true
+	}
+	if row.hasHealth {
+		return row.healthReading, true
+	}
+	return sourceReading{}, false
+}
+
+func (a *App) formatSourceStatus(s sources.Source, invalid bool, r sourceReading, hasReading bool) string {
 	if a.sources.checking[s.ID] {
 		return "checking…"
 	}
-	if _, err := sources.Build(s.ID, s.Config, a.cfg.ProxyHTTPClient()); err != nil {
+	if invalid {
 		return "configuration invalid"
 	}
 	if until := a.sourceBlockedUntil(s); !until.IsZero() {
 		return blockedRetryLabel(until)
 	}
-	r, ok := a.sourceReading(s)
-	if !ok {
+	if !hasReading {
 		if !s.Config.Enabled {
 			return "disabled"
 		}
@@ -352,6 +425,15 @@ func (a *App) sourceStatus(s sources.Source) string {
 	return sourceFailure(r.probe)
 }
 
+func (a *App) sourceStatus(s sources.Source) string {
+	if a.sources.checking[s.ID] {
+		return "checking…"
+	}
+	_, err := sources.Build(s.ID, s.Config, a.cfg.ProxyHTTPClient())
+	r, ok := a.sourceReading(s)
+	return a.formatSourceStatus(s, err != nil, r, ok)
+}
+
 func (a *App) viewSources() string {
 	if a.sources.catalog != nil {
 		return a.viewSourceCatalog()
@@ -359,14 +441,15 @@ func (a *App) viewSources() string {
 	if a.sources.editor != nil {
 		return a.viewSourceEditor()
 	}
-	list := sources.List(a.cfg)
+	cached := a.ensureSourceCache()
 	width := a.contentWidth()
 	lines := []string{styleTitle.Render("Search sources"), styleDim.Render("Choose an index below, or press a to add more sources."), ""}
-	if len(list) == 0 {
+	if len(cached) == 0 {
 		lines = append(lines, styleDim.Render("No sources configured."))
 	} else {
-		rows := renderWindow(&a.sources.win, len(list), a.sourceRows(), width, func(i int, selected bool) string {
-			s := list[i]
+		rows := renderWindow(&a.sources.win, len(cached), a.sourceRows(), width, func(i int, selected bool) string {
+			row := cached[i]
+			s := row.source
 			state := "off"
 			if s.Config.Enabled {
 				state = "on "
@@ -377,21 +460,24 @@ func (a *App) viewSources() string {
 			label := padRight(s.Label, 23)
 			if width < 65 {
 				labelWidth := max(8, min(20, width-18))
-				label = padRight(truncate(s.Label, labelWidth), labelWidth)
+				label = fitPadRight(s.Label, labelWidth)
 			}
-			text := a.sourceStatus(s)
+			r, hasR := a.cachedSourceReading(row)
+			text := a.formatSourceStatus(s, row.invalid, r, hasR)
 			status := styleDim.Render(text)
 			if strings.HasPrefix(text, "working ·") {
 				status = styleOK.Render(text)
 			} else if !a.sources.checking[s.ID] && text != "not checked" && text != "disabled" {
 				status = styleHealthMid.Render(text)
 			}
-			return fmt.Sprintf("[%s] %s %s", state, label, status)
+			return "[" + state + "] " + label + " " + status
 		})
 		lines = append(lines, rows, "")
-		selected := list[a.sources.win.cursor]
-		detail := a.sourceStatus(selected)
-		if r, ok := a.sourceReading(selected); ok && !a.sources.checking[selected.ID] && !r.unverified {
+		selRow := cached[a.sources.win.cursor]
+		selected := selRow.source
+		r, hasR := a.cachedSourceReading(selRow)
+		detail := a.formatSourceStatus(selected, selRow.invalid, r, hasR)
+		if hasR && !a.sources.checking[selected.ID] && !r.unverified {
 			detail += " · checked " + r.at.Local().Format("Jan 2 15:04")
 		}
 		description := sources.Description(selected)

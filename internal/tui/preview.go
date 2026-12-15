@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -44,6 +45,10 @@ type previewModel struct {
 	selectedCount    int
 	warningCount     int
 	dirCount         int
+	metaStatus       engine.MetadataStatus
+	hasMetaStatus    bool
+	metaCtx          context.Context
+	metaCancel       context.CancelFunc
 }
 
 func newPreviewModel(h metainfo.Hash, magnet, name string, from screen, owned bool) previewModel {
@@ -53,8 +58,20 @@ func newPreviewModel(h metainfo.Hash, magnet, name string, from screen, owned bo
 	}
 }
 
-// refresh polls the engine for file metadata once it arrives.
+func (p *previewModel) stopMetaWatch() {
+	if p.metaCancel != nil {
+		p.metaCancel()
+		p.metaCancel = nil
+	}
+	p.metaCtx = nil
+}
+
+// refresh polls the engine for file metadata once it arrives and caches
+// discovery status so View() never acquires Engine locks.
 func (p *previewModel) refresh(eng *engine.Engine) {
+	if eng == nil {
+		return
+	}
 	if p.saveDir == "" {
 		if snap, ok := eng.Snapshot(p.hash); ok {
 			p.saveDir = snap.DownloadDir
@@ -65,18 +82,20 @@ func (p *previewModel) refresh(eng *engine.Engine) {
 	}
 	if files, ok := eng.Files(p.hash); ok {
 		p.files = files
-		p.tree = buildFileTree(files)
 		p.excluded = junkFiles(files)
 		p.autoSkipped = len(p.excluded)
 
-		if inferred := p.inferredName(); inferred != "" && strings.HasPrefix(p.name, "magnet · ") {
+		if inferred := inferredNameFromFiles(files); inferred != "" && strings.HasPrefix(p.name, "magnet · ") {
 			p.name = inferred
 		}
 		p.tree = buildPreviewTree(files, p.excluded)
 		p.rebuildRows()
 		p.rebuildStats()
 		p.ready = true
+		p.stopMetaWatch()
+		return
 	}
+	p.metaStatus, p.hasMetaStatus = eng.MetadataDiscovery(p.hash)
 }
 
 func (p *previewModel) rebuildRows() {
@@ -117,6 +136,7 @@ func (p *previewModel) rebuildStats() {
 	}
 	p.dirCount = countDirs(p.tree)
 	p.statsReady = true
+	syncTreeCounts(p.tree, p.excluded)
 	p.recomputeSelection()
 }
 
@@ -159,6 +179,7 @@ func (a *App) updatePreview(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case "c":
 		return a, a.openPreviewCategories()
 	case "esc":
+		p.stopMetaWatch()
 		if p.owned {
 			a.eng.Remove(p.hash, false) // discard only metadata-only torrents we added
 		}
@@ -206,10 +227,16 @@ func (a *App) updatePreview(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case "a": // include all
 		p.excluded = map[int]bool{}
+		if p.tree != nil {
+			p.tree.setSubtreeIncluded(true)
+		}
 		p.recomputeSelection()
 	case "n": // exclude all
 		for _, f := range p.files {
 			p.excluded[f.Index] = true
+		}
+		if p.tree != nil {
+			p.tree.setSubtreeIncluded(false)
 		}
 		p.recomputeSelection()
 	case "enter":
@@ -292,21 +319,47 @@ func (p *previewModel) toggleNode(n *fileNode) {
 	if n.fileIdx >= 0 {
 		if p.excluded[n.fileIdx] {
 			delete(p.excluded, n.fileIdx)
+			if n.countsValid {
+				n.adjustIncludedUp(1)
+			}
 		} else {
 			p.excluded[n.fileIdx] = true
+			if n.countsValid {
+				n.adjustIncludedUp(-1)
+			}
 		}
 		return
 	}
 	var leaves []int
 	n.leafIndices(&leaves)
-	if nodeCheck(n, p.excluded) != checkNone {
+	var st checkState
+	if n.countsValid {
+		st = n.cachedCheckState()
+	} else {
+		st = nodeCheck(n, p.excluded)
+	}
+	if st != checkNone {
 		for _, idx := range leaves {
 			p.excluded[idx] = true
+		}
+		if n.countsValid {
+			delta := -n.includedCount
+			n.setSubtreeIncluded(false)
+			if n.parent != nil {
+				n.parent.adjustIncludedUp(delta)
+			}
 		}
 		return
 	}
 	for _, idx := range leaves {
 		delete(p.excluded, idx)
+	}
+	if n.countsValid {
+		delta := len(n.leaves) - n.includedCount
+		n.setSubtreeIncluded(true)
+		if n.parent != nil {
+			n.parent.adjustIncludedUp(delta)
+		}
 	}
 }
 
@@ -317,14 +370,29 @@ func (p *previewModel) currentNode() *fileNode {
 	return p.rows[p.win.cursor]
 }
 
-func (p *previewModel) inferredName() string {
-	if p.tree == nil || len(p.tree.children) == 0 {
+func inferredNameFromFiles(files []engine.FileInfo) string {
+	if len(files) == 0 {
 		return ""
 	}
-	if len(p.tree.children) == 1 {
-		return p.tree.children[0].name
+	var single string
+	singleIsDir := false
+	for i, f := range files {
+		parts := splitTorrentPath(f.Path)
+		if len(parts) == 0 {
+			parts = []string{"?"}
+		}
+		top := parts[0]
+		isDir := len(parts) > 1
+		if i == 0 {
+			single = top
+			singleIsDir = isDir
+			continue
+		}
+		if top != single || isDir != singleIsDir {
+			return ""
+		}
 	}
-	return p.name
+	return single
 }
 
 func previewName(magnet, name string) string {
@@ -360,6 +428,7 @@ func magnetHashPrefix(magnet string) string {
 // startPreviewDownload commits the file selection and jumps to downloads.
 func (a *App) startPreviewDownload() tea.Cmd {
 	p := &a.preview
+	p.stopMetaWatch()
 	if !p.owned {
 		a.screen = screenDownloads
 		return a.showToast("already in downloads", toastOK, toastQuick)
@@ -409,7 +478,7 @@ func (a *App) viewPreview() string {
 
 	if !p.ready {
 		waited := time.Since(p.startedAt).Round(time.Second)
-		status, hasStatus := a.eng.MetadataDiscovery(p.hash)
+		status, hasStatus := p.metaStatus, p.hasMetaStatus
 		if hasStatus && status.Waiting > 0 {
 			waited = status.Waiting.Round(time.Second)
 		}
@@ -485,7 +554,14 @@ func (p *previewModel) selectedFiles() int {
 }
 
 func (p *previewModel) checkbox(n *fileNode) string {
-	switch nodeCheck(n, p.excluded) {
+	p.ensureStats()
+	var st checkState
+	if n.countsValid {
+		st = n.cachedCheckState()
+	} else {
+		st = nodeCheck(n, p.excluded)
+	}
+	switch st {
 	case checkAll:
 		return styleOK.Render("[✓]")
 	case checkMixed:
@@ -496,7 +572,10 @@ func (p *previewModel) checkbox(n *fileNode) string {
 }
 
 func (p *previewModel) renderNode(n *fileNode, lay previewLayout, maxFile int64) string {
-	icon, _ := fileKind(n.name)
+	icon := n.icon
+	if icon == "" && n.fileIdx >= 0 {
+		icon, _ = fileKind(n.name)
+	}
 	size := n.length
 	bar := ""
 	risk := ""
@@ -504,7 +583,11 @@ func (p *previewModel) renderNode(n *fileNode, lay previewLayout, maxFile int64)
 		if f, ok := p.fileByIndex(n.fileIdx); ok {
 			size = f.Length
 			bar = fileSizeBar(size, maxFile, lay.barW)
-			if riskFor(f.Path) != "" {
+			r := n.risk
+			if !n.countsValid && r == "" {
+				r = riskFor(f.Path)
+			}
+			if r != "" {
 				risk = styleHealthMid.Render("⚠")
 			}
 		}
@@ -517,7 +600,7 @@ func (p *previewModel) renderNode(n *fileNode, lay previewLayout, maxFile int64)
 		} else {
 			icon = styleKey.Render("▾")
 		}
-		bar = styleFaint.Render(strings.Repeat("░", lay.barW))
+		bar = styleFaint.Render(repeatSizeEmpty(lay.barW))
 	}
 	nameW := lay.nameW - n.depth*2 - 2
 	if nameW < 8 {
@@ -527,14 +610,8 @@ func (p *previewModel) renderNode(n *fileNode, lay previewLayout, maxFile int64)
 	if n.fileIdx < 0 {
 		label = truncate(n.name, nameW-1) + styleKey.Render("/")
 	}
-	name := strings.Repeat("  ", n.depth) + icon + " " + label
-	line := fmt.Sprintf("%s  %s %s %s %*s",
-		p.checkbox(n),
-		padRight(name, lay.nameW),
-		padRight(risk, 1),
-		bar,
-		lay.sizeW, humanBytes(size),
-	)
+	name := repeatSpace(n.depth*2) + icon + " " + label
+	line := p.checkbox(n) + "  " + padRight(name, lay.nameW) + " " + padRight(risk, 1) + " " + bar + " " + padLeft(humanBytes(size), lay.sizeW)
 	if n.fileIdx >= 0 && p.excluded[n.fileIdx] {
 		line = styleFaint.Render(line)
 	}
@@ -551,12 +628,12 @@ func fileSizeBar(size, maxSize int64, cells int) string {
 		return ""
 	}
 	if maxSize <= 0 || size <= 0 {
-		return styleFaint.Render(strings.Repeat("░", cells))
+		return styleFaint.Render(repeatSizeEmpty(cells))
 	}
 	filled := int((size*int64(cells) + maxSize - 1) / maxSize)
 	filled = max(1, min(cells, filled))
-	return styleSeeders.Render(strings.Repeat("▓", filled)) +
-		styleFaint.Render(strings.Repeat("░", cells-filled))
+	return styleSeeders.Render(repeatSizeFill(filled)) +
+		styleFaint.Render(repeatSizeEmpty(cells-filled))
 }
 
 func fileKind(name string) (icon, label string) {
@@ -671,6 +748,7 @@ func buildPreviewTree(files []engine.FileInfo, excluded map[int]bool) *fileNode 
 	extra := buildFileTree(extras)
 	extra.name = "Extras"
 	extra.collapsed = true
+	extra.parent = root
 	sortFileTree(extra, 0)
 	root.children = append(root.children, extra)
 	root.length += extra.length

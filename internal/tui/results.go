@@ -2,14 +2,15 @@ package tui
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/sahilm/fuzzy"
 
 	"github.com/melqtx/tork/internal/aggregator"
@@ -19,15 +20,30 @@ import (
 	"github.com/melqtx/tork/internal/rank"
 )
 
-// scoredRow is a search result with its parsed tags and computed score cached.
+// scoredRow is a search result with its parsed tags, score, and derived view
+// strings cached once at ingest/merge time.
 type scoredRow struct {
 	res                    provider.Result
 	hash                   string // cached res.InfoHash(); "" for detail-page rows (see insertRow)
+	identity               string // cached rowIdentity
 	tags                   rank.Tags
 	score                  float64
 	noisy                  bool // display-only: dead/cam/off-topic/language-variant, dimmed in the list
+	hardFake               bool // obvious fake/malware/password-protected release, hard-sunk
 	match                  queryAssessment
 	matchQuery, matchTitle string
+
+	computed          bool
+	year              string
+	trackerCount      int
+	browseCat         string
+	readableTitle     string
+	releaseGroup      string
+	groupKey          string
+	groupLabel        string
+	fingerprint       string
+	noiseReasons      []string
+	suspiciousReasons []string
 }
 
 type sortMode int
@@ -49,60 +65,75 @@ func (s sortMode) String() string {
 }
 
 type resultsModel struct {
-	browser         bool
-	editSearch      bool
-	navFocused      bool
-	navCursor       int
-	category        int
-	hideDead        bool
-	curated         bool
-	picks           []pickItem
-	pickWin         listWindow
-	pickKey         string
-	pickPinned      bool
-	pickExpanded    map[rank.Resolution]bool
-	pickPrefs       pickPreferences
-	pickDraft       pickPreferences
-	pickPanel       bool
-	sourcePanel     bool
-	sourceWin       listWindow
-	panelWin        listWindow
-	searchID        uint64
-	query           string
-	rows            []scoredRow     // sorted by the active sort mode
-	seen            map[string]bool // dedupe across providers/retries
-	hashes          map[string]bool // infohashes already on a row, for cross-provider merging
-	merged          int             // duplicate listings folded into an existing row
-	visible         []int           // indices into rows after fuzzy filter
-	matched         map[int][]int   // row index -> matched rune positions in title
-	win             listWindow      // cursor over visible (flat mode)
-	selectedKey     string          // stable identity; keeps selection through streamed inserts
-	selectionPinned bool            // false keeps following the best row until the user moves
-	filtering       bool
-	filterIn        textinput.Model
-	filterErr       string
-	filterHint      string
-	filterCommitted bool // Enter switches the live editor to strict validation
-	status          map[string]aggregator.StatusEvent
-	searching       bool
-	resolving       bool
-	resolveYank     bool
-	resolveID       uint64
-	resolveCancel   context.CancelFunc
-	weights         rank.Weights
-	sort            sortMode
+	browser            bool
+	editSearch         bool
+	navFocused         bool
+	navCursor          int
+	category           int
+	hideDead           bool
+	curated            bool
+	picks              []pickItem
+	pickWin            listWindow
+	pickKey            string
+	pickPinned         bool
+	pickExpanded       map[rank.Resolution]bool
+	pickPrefs          pickPreferences
+	pickDraft          pickPreferences
+	pickPanel          bool
+	sourcePanel        bool
+	sourceWin          listWindow
+	panelWin           listWindow
+	searchID           uint64
+	query              string
+	preparedQuery      rank.PreparedQuery
+	preparedQueryReady bool
+	lastSort           sortMode
+	lastQuery          string
+	lastPref           int
+	rows               []scoredRow     // sorted by the active sort mode
+	seen               map[string]bool // dedupe across providers/retries
+	hashIdx            map[string]int  // infohash -> index in rows, for O(1) cross-provider merging
+	merged             int             // duplicate listings folded into an existing row
+	visible            []int           // indices into rows after fuzzy filter
+	eligible           []int           // reusable buffer for refreshFilter
+	titles             []string        // reusable buffer for fuzzy.Find in refreshFilter
+	matched            map[int][]int   // row index -> matched rune positions in title
+	win                listWindow      // cursor over visible (flat mode)
+	selectedKey        string          // stable identity; keeps selection through streamed inserts
+	selectionPinned    bool            // false keeps following the best row until the user moves
+	filtering          bool
+	filterIn           textinput.Model
+	filterErr          string
+	filterHint         string
+	filterCommitted    bool // Enter switches the live editor to strict validation
+	status             map[string]aggregator.StatusEvent
+	searching          bool
+	resolving          bool
+	resolveYank        bool
+	resolveID          uint64
+	resolveCancel      context.CancelFunc
+	weights            rank.Weights
+	sort               sortMode
 
-	grouped          bool // source-graph view toggle (see graphview.go)
-	groups           []group
-	gwin             listWindow // cursor over the flattened grouped view
-	graphSelectedKey string     // group/result identity; survives regrouping
-	bestIdx          int        // r.rows index of the single best pick, or -1 (see recomputeBest)
-	meterMax         int        // max seeders among visible rows: one shared meter scale
-	resortPending    bool       // a merge changed a row's sort key; refreshFilter re-orders
+	grouped           bool // source-graph view toggle (see graphview.go)
+	groups            []group
+	navCache          []navItem
+	navCacheCollapsed []bool
+	navCacheValid     bool
+	gwin              listWindow // cursor over the flattened grouped view
+	graphSelectedKey  string     // group/result identity; survives regrouping
+	bestIdx           int        // r.rows index of the single best pick, or -1 (see recomputeBest)
+	meterMax          int        // max seeders among visible rows: one shared meter scale
+	resortPending     bool       // insert/merge/sort changed row order; refreshFilter re-sorts
 
-	resultCh <-chan provider.Result
-	statusCh <-chan aggregator.StatusEvent
-	cancel   context.CancelFunc
+	resultCh      <-chan provider.Result
+	statusCh      <-chan aggregator.StatusEvent
+	searchCtx     context.Context
+	cancel        context.CancelFunc
+	scrapeStarted bool
+	topPrefetched bool
+	hoverSeq      uint64
+	prefetched    map[string]bool
 
 	openResults bool // channel-closed bookkeeping
 	openStatus  bool
@@ -115,7 +146,7 @@ func newResultsModel(w rank.Weights) resultsModel {
 	fi.CharLimit = 100
 	return resultsModel{
 		seen:        make(map[string]bool),
-		hashes:      make(map[string]bool),
+		hashIdx:     make(map[string]int),
 		matched:     make(map[int][]int),
 		status:      make(map[string]aggregator.StatusEvent),
 		filterIn:    fi,
@@ -124,6 +155,14 @@ func newResultsModel(w rank.Weights) resultsModel {
 		openResults: true,
 		openStatus:  true,
 	}
+}
+
+func (r *resultsModel) ensurePreparedQuery() rank.PreparedQuery {
+	if !r.preparedQueryReady || r.preparedQuery.Raw != r.query {
+		r.preparedQuery = rank.PrepareQuery(r.query)
+		r.preparedQueryReady = true
+	}
+	return r.preparedQuery
 }
 
 // betterThan reports whether row a should rank above row b under the active
@@ -163,7 +202,7 @@ func (a *App) updateResults(msg tea.Msg) (tea.Model, tea.Cmd) {
 					r.openResults = false
 					r.searching = r.openStatus
 					r.refreshFilter()
-					return a, nil
+					return a, a.onSearchResultsClosed()
 				}
 				r.insertRow(res)
 			default:
@@ -186,7 +225,7 @@ func (a *App) updateResults(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		r.openResults = false
 		r.searching = r.openStatus
-		return a, nil
+		return a, a.onSearchResultsClosed()
 
 	case statusClosedMsg:
 		if msg.searchID != r.searchID {
@@ -195,6 +234,61 @@ func (a *App) updateResults(msg tea.Msg) (tea.Model, tea.Cmd) {
 		r.openStatus = false
 		r.searching = r.openResults
 		return a, nil
+
+	case trackerScrapeMsg:
+		if msg.searchID != r.searchID || len(msg.results) == 0 {
+			return a, nil
+		}
+		changed := false
+		for i := range r.rows {
+			h20, ok := parseInfoHash20(r.rows[i].hash)
+			if !ok {
+				continue
+			}
+			sr, hit := msg.results[h20]
+			if !hit {
+				continue
+			}
+			res := r.rows[i].res
+			if sr.Seeders <= 0 && sr.Leechers <= 0 && res.KnownSeeders() {
+				continue
+			}
+			if res.Seeders != sr.Seeders || res.Leechers != sr.Leechers || !res.KnownSeeders() || !res.KnownLeechers() {
+				res.Seeders = sr.Seeders
+				res.Leechers = sr.Leechers
+				res.SeedersUnknown = false
+				res.LeechersUnknown = false
+				r.rows[i] = r.newRow(res)
+				changed = true
+			}
+		}
+		if changed {
+			r.resortPending = true
+			r.refreshFilter()
+		}
+		return a, nil
+
+	case prefetchHoverMsg:
+		if msg.searchID != r.searchID || msg.seq != r.hoverSeq || msg.magnet == "" || !a.canPrefetchMetadata() {
+			return a, nil
+		}
+		if r.prefetched == nil {
+			r.prefetched = make(map[string]bool)
+		}
+		if r.prefetched[msg.magnet] {
+			return a, nil
+		}
+		r.prefetched[msg.magnet] = true
+		ctx := r.searchCtx
+		if ctx == nil {
+			ctx = a.lifecycleCtx()
+		}
+		eng := a.eng
+		magnet := msg.magnet
+		return a, func() tea.Msg {
+			eng.PrefetchMetadata(ctx, magnet)
+			return nil
+		}
 
 	case magnetResolvedMsg:
 		if msg.searchID != r.searchID || msg.resolveID != r.resolveID {
@@ -234,7 +328,7 @@ func (a *App) updateResultsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// keys common to both flat and grouped views
 	switch msg.String() {
 	case "q":
-		return a, tea.Quit
+		return a, a.quit()
 	case "s":
 		r.sourcePanel = true
 		return a, nil
@@ -348,7 +442,7 @@ func (a *App) updateResultsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	r.syncFlatSelection()
-	return a, nil
+	return a, a.maybeScheduleHoverPrefetch()
 }
 
 func (a *App) updateResultsFilter(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -432,7 +526,7 @@ func (a *App) startResolve(res provider.Result, preview, yank bool) tea.Cmd {
 	a.results.resolveID++
 	searchID := a.results.searchID
 	resolveID := a.results.resolveID
-	ctx, cancel := context.WithTimeout(context.Background(), a.cfg.SearchTimeout())
+	ctx, cancel := context.WithTimeout(a.lifecycleCtx(), a.cfg.SearchTimeout())
 	a.results.resolveCancel = cancel
 	return func() (msg tea.Msg) {
 		defer cancel()
@@ -509,11 +603,12 @@ func (a *App) launchCmd(res provider.Result, preview bool) tea.Cmd {
 
 func (a *App) launchTorrentURLPreviewCmd(rawURL, name string) tea.Cmd {
 	from := a.screen
+	baseCtx := a.lifecycleCtx()
 	return func() (msg tea.Msg) {
 		defer guard(&msg, func(r any) tea.Msg {
 			return previewReadyMsg{magnet: rawURL, name: name, from: from, err: fmt.Errorf("add panicked: %v", r)}
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
 		defer cancel()
 		h, metaName, magnet, owned, err := a.eng.AddTorrentURLForPreview(ctx, rawURL)
 		if metaName != "" {
@@ -571,80 +666,125 @@ func (a *App) addTorrentCmd(
 	}
 }
 
-// insertRow adds a result keeping rows sorted by the active mode. Two kinds of
-// duplicate are dropped here: the same listing arriving twice (a provider
-// retry), and the same torrent listed by a second index, which is folded into
-// the row that already holds that infohash instead of taking a line of its own.
-//
-// It does NOT refresh the view - callers batch a refresh after draining a burst
-// of streamed results, so the O(n) re-filter/re-group runs once per Update
-// rather than once per result.
+// insertRow appends a result in O(1) and merges cross-provider infohash
+// duplicates in O(1) via hashIdx. Sorting is deferred to refreshFilter so a
+// burst of streamed results pays one sort instead of O(N²) slice shifts.
 func (r *resultsModel) insertRow(res provider.Result) {
-	if r.seen[res.Key()] {
+	if r.seen == nil {
+		r.seen = make(map[string]bool)
+	}
+	if r.hashIdx == nil {
+		r.hashIdx = make(map[string]int)
+	}
+	key := res.Key()
+	if r.seen[key] {
 		return
 	}
-	r.seen[res.Key()] = true
+	r.seen[key] = true
 	row := r.newRow(res)
-	if row.hash != "" && r.hashes[row.hash] && r.mergeRow(row) {
-		return
-	}
 	if row.hash != "" {
-		r.hashes[row.hash] = true
+		if _, exists := r.hashIdx[row.hash]; exists && r.mergeRow(row) {
+			return
+		}
+		r.hashIdx[row.hash] = len(r.rows)
 	}
-	// first position where the existing row is not better than the new one
-	pos := sort.Search(len(r.rows), func(i int) bool { return !r.betterThan(r.rows[i], row) })
-	r.rows = append(r.rows, scoredRow{})
-	copy(r.rows[pos+1:], r.rows[pos:])
-	r.rows[pos] = row
+	r.rows = append(r.rows, row)
+	r.resortPending = true
 }
 
 // newRow caches everything derived from a result: its infohash identity, parsed
-// tags, score, and noise verdict. Called again after a merge, because folding
-// in another index changes the seeder count and trust flag the score reads.
+// tags, query-aware score, noise/suspicious verdicts, and view strings. Called
+// again after a merge or live scrape because seeder counts and titles can change.
 func (r *resultsModel) newRow(res provider.Result) scoredRow {
+	pq := r.ensurePreparedQuery()
 	tags := rank.Parse(res.Title)
-	row := scoredRow{
-		res:   res,
-		hash:  res.InfoHash(),
-		tags:  tags,
-		score: rank.Score(res, tags, r.weights),
-		noisy: rank.Noisy(r.query, res.Title, tags, res.Seeders, res.KnownSeeders()),
+	score, qm := rank.ScoreQuery(pq, res, tags, r.weights)
+	hash := res.InfoHash()
+	identity := "row:" + res.Key()
+	if hash != "" {
+		identity = "hash:" + hash
 	}
-	row.match = assessQuery(r.query, row)
-	row.matchQuery, row.matchTitle = r.query, res.Title
-	return row
+	_, year := rank.SplitTitle(res.Title)
+	browseCat := browseCategoryFor(res.Category)
+	releaseGroup := tags.Group
+	if releaseGroup == "" {
+		releaseGroup = rank.ReleaseGroup(res.Title)
+	}
+	noiseQuery := pq.CleanQuery
+	if noiseQuery == "" {
+		noiseQuery = r.query
+	}
+	if len(pq.Langs) > 0 {
+		noiseQuery = noiseQuery + " " + strings.Join(pq.Langs, " ")
+	}
+	noiseReasons := rank.NoiseReasons(noiseQuery, res.Title, tags, res.Seeders, res.KnownSeeders())
+	suspReasons := rank.SuspiciousReasons(res, tags)
+	hardFake := rank.IsHardFake(suspReasons)
+	return scoredRow{
+		res:               res,
+		hash:              hash,
+		identity:          identity,
+		tags:              tags,
+		score:             score,
+		noisy:             len(noiseReasons) > 0 || hardFake,
+		hardFake:          hardFake,
+		match:             queryMatchToAssessment(pq, qm),
+		matchQuery:        r.query,
+		matchTitle:        res.Title,
+		computed:          true,
+		year:              year,
+		trackerCount:      res.TrackerCountFast(),
+		browseCat:         browseCat,
+		readableTitle:     readableReleaseTitle(res.Title),
+		releaseGroup:      releaseGroup,
+		groupKey:          browseCat + "|" + rank.GroupKey(res.Title, tags),
+		groupLabel:        rank.GroupLabel(res.Title, tags),
+		fingerprint:       computeLeafFingerprint(res.Title, tags, releaseGroup),
+		noiseReasons:      noiseReasons,
+		suspiciousReasons: suspReasons,
+	}
 }
 
 // mergeRow folds a second index's listing of a torrent already on the list into
-// the existing row, so one torrent occupies one line however many indexes
-// carry it - and, more usefully, so the magnet we hand the engine announces to
-// every tracker any of those indexes knew about.
-//
-// The more descriptive of the two listings keeps the title, which is what the
-// tag parser, the group label, and the ranker all read: whichever index
-// answered first should not get to name the release. Rows are scanned rather
-// than indexed by hash because a sorted insert shifts every position after it,
-// and this only runs on an actual duplicate.
-//
-// Reports whether a row was found. A false means the hash index and the rows
-// disagreed, which nothing can currently cause; the caller then adds the
-// listing as its own row, because showing one torrent twice is a far better
-// failure than dropping a search result on the floor.
+// the existing row in O(1) via hashIdx, so one torrent occupies one line however
+// many indexes carry it and the merged magnet carries the union of trackers.
 func (r *resultsModel) mergeRow(incoming scoredRow) bool {
-	for i := range r.rows {
-		if r.rows[i].hash != incoming.hash {
-			continue
+	idx, ok := r.hashIdx[incoming.hash]
+	if !ok || idx < 0 || idx >= len(r.rows) || r.rows[idx].hash != incoming.hash {
+		// Defensive fallback if rows were mutated outside insertRow/refreshFilter.
+		idx = -1
+		for i := range r.rows {
+			if r.rows[i].hash == incoming.hash {
+				idx = i
+				r.hashIdx[incoming.hash] = i
+				break
+			}
 		}
-		keep, other := r.rows[i], incoming
-		if richerRelease(other, keep) {
-			keep, other = other, keep
+		if idx < 0 {
+			return false
 		}
-		r.rows[i] = r.newRow(provider.Merge(keep.res, other.res))
-		r.merged++
-		r.resortPending = true // a higher seeder count can outrank the row above
-		return true
 	}
-	return false
+	keep, other := r.rows[idx], incoming
+	if richerRelease(other, keep) {
+		keep, other = other, keep
+	}
+	r.rows[idx] = r.newRow(provider.Merge(keep.res, other.res))
+	r.merged++
+	r.resortPending = true // a higher seeder count can outrank the row above
+	return true
+}
+
+func (r *resultsModel) rebuildHashIdx() {
+	if r.hashIdx == nil {
+		r.hashIdx = make(map[string]int, len(r.rows))
+	} else {
+		clear(r.hashIdx)
+	}
+	for i := range r.rows {
+		if h := r.rows[i].hash; h != "" {
+			r.hashIdx[h] = i
+		}
+	}
 }
 
 // resort re-orders all rows after a sort-mode change and rebuilds the view.
@@ -653,15 +793,25 @@ func (r *resultsModel) resort() {
 	r.refreshFilter()
 }
 
-// refreshFilter recomputes visible rows and match highlights, first re-ordering
-// rows when a merge (or a sort-mode change) invalidated their position.
+// refreshFilter recomputes visible rows and match highlights, only re-sorting
+// rows when an insert, merge, sort-mode change, or query change invalidated order.
 func (r *resultsModel) refreshFilter() {
-	r.resortPending = false
-	sort.SliceStable(r.rows, func(i, j int) bool { return r.betterThan(r.rows[i], r.rows[j]) })
+	if r.resortPending || r.sort != r.lastSort || r.query != r.lastQuery || r.pickPrefs.preference != r.lastPref {
+		r.resortPending = false
+		r.lastSort = r.sort
+		r.lastQuery = r.query
+		r.lastPref = r.pickPrefs.preference
+		sort.SliceStable(r.rows, func(i, j int) bool { return r.betterThan(r.rows[i], r.rows[j]) })
+		r.rebuildHashIdx()
+	}
 	term := strings.TrimSpace(r.filterIn.Value())
-	filter := parseResultFilter(term)
-	if r.filtering && !r.filterCommitted {
-		filter = parseLiveResultFilter(term)
+	var filter parsedResultFilter
+	if term != "" {
+		if r.filtering && !r.filterCommitted {
+			filter = parseLiveResultFilter(term)
+		} else {
+			filter = parseResultFilter(term)
+		}
 	}
 	r.filterErr = ""
 	if filter.err != nil {
@@ -673,45 +823,66 @@ func (r *resultsModel) refreshFilter() {
 		filter.hint = ""
 	}
 	r.filterHint = filter.hint
-	r.matched = make(map[int][]int)
-	if term == "" {
-		r.visible = r.visible[:0]
-		for i := range r.rows {
-			r.visible = append(r.visible, i)
+	if len(r.matched) > 0 {
+		clear(r.matched)
+	}
+	r.visible = r.visible[:0]
+	catName := ""
+	if r.category > 0 && r.category < len(browseCategories) {
+		catName = browseCategories[r.category]
+	}
+	rowAllowed := func(row scoredRow) bool {
+		if !r.pickPrefs.allows(row) {
+			return false
 		}
-	} else {
-		var eligible []int
-		var titles []string
-		for i, row := range r.rows {
-			if filter.matches(row) {
-				eligible = append(eligible, i)
-				titles = append(titles, row.res.Title)
+		if r.hideDead && row.res.KnownSeeders() && row.res.Seeders <= 0 {
+			return false
+		}
+		if catName != "" && browseCategory(row) != catName {
+			return false
+		}
+		return true
+	}
+	if term == "" {
+		for i := range r.rows {
+			if rowAllowed(r.rows[i]) {
+				r.visible = append(r.visible, i)
 			}
 		}
-		r.visible = r.visible[:0]
-		if filter.text == "" {
-			r.visible = append(r.visible, eligible...)
-		} else {
-			for _, match := range fuzzy.Find(filter.text, titles) {
-				idx := eligible[match.Index]
+	} else if filter.text == "" {
+		for i := range r.rows {
+			row := r.rows[i]
+			if rowAllowed(row) && filter.matches(row) {
+				r.visible = append(r.visible, i)
+			}
+		}
+	} else {
+		r.eligible = r.eligible[:0]
+		r.titles = r.titles[:0]
+		for i := range r.rows {
+			row := r.rows[i]
+			if rowAllowed(row) && filter.matches(row) {
+				r.eligible = append(r.eligible, i)
+				r.titles = append(r.titles, row.res.Title)
+			}
+		}
+		if len(r.eligible) > 0 {
+			if r.matched == nil {
+				r.matched = make(map[int][]int, len(r.eligible))
+			}
+			for _, match := range fuzzy.Find(filter.text, r.titles) {
+				idx := r.eligible[match.Index]
 				r.matched[idx] = match.MatchedIndexes
 			}
 			// Filtering narrows the list; it must not replace the chosen sort
 			// with the fuzzy matcher's independent relevance order.
-			for _, idx := range eligible {
+			for _, idx := range r.eligible {
 				if _, ok := r.matched[idx]; ok {
 					r.visible = append(r.visible, idx)
 				}
 			}
 		}
 	}
-	eligible := r.visible[:0]
-	for _, idx := range r.visible {
-		if r.pickPrefs.allows(r.rows[idx]) && (!r.hideDead || !r.rows[idx].res.KnownSeeders() || r.rows[idx].res.Seeders > 0) && (r.category == 0 || browseCategory(r.rows[idx]) == browseCategories[r.category]) {
-			eligible = append(eligible, idx)
-		}
-	}
-	r.visible = eligible
 	r.restoreFlatSelection()
 	r.recomputeBest()
 	if r.curated {
@@ -726,6 +897,9 @@ func (r *resultsModel) refreshFilter() {
 // A known infohash is the strongest identity; detail-page-only rows fall back
 // to the provider result key until a magnet is resolved.
 func rowIdentity(row scoredRow) string {
+	if row.identity != "" {
+		return row.identity
+	}
 	if row.hash != "" {
 		return "hash:" + row.hash
 	}
@@ -871,16 +1045,27 @@ func (a *App) viewResults() string {
 		b.WriteString(renderWindow(&r.win, len(r.visible), listH, width, func(vi int, selected bool) string {
 			idx := r.visible[vi]
 			row := r.rows[idx]
-			line := fmt.Sprintf("%s %s %*s %s %s %s  %s",
-				healthDot(row.res.Seeders),
-				r.renderTitle(idx, lay.titleW),
-				lay.sizeW, truncate(row.res.Size, lay.sizeW),
-				styleSeeders.Render(fmt.Sprintf("%*s", lay.seedW, reportedCount(row.res.Seeders, row.res.KnownSeeders()))),
-				styleLeechers.Render(fmt.Sprintf("%*s", lay.leechW, reportedCount(row.res.Leechers, row.res.KnownLeechers()))),
-				styleFaint.Render(fmt.Sprintf("%*s", lay.resW, row.tags.Resolution.String())),
-				sourceTag(row.res, false),
-			)
-			if !selected && row.noisy {
+			sizeStr := fitPadLeft(row.res.Size, lay.sizeW)
+			seedStr := padLeft(reportedCount(row.res.Seeders, row.res.KnownSeeders()), lay.seedW)
+			leechStr := padLeft(reportedCount(row.res.Leechers, row.res.KnownLeechers()), lay.leechW)
+			resStr := padLeft(row.tags.Resolution.String(), lay.resW)
+			if selected {
+				dot := "●"
+				if row.res.Seeders == 0 {
+					dot = "○"
+				}
+				return dot + " " + fitPadRight(row.res.Title, lay.titleW) + " " +
+					sizeStr + " " + seedStr + " " + leechStr + " " + resStr + "  " +
+					sourceTag(row.res, true)
+			}
+			line := healthDot(row.res.Seeders) + " " +
+				r.renderTitle(idx, lay.titleW) + " " +
+				sizeStr + " " +
+				styleSeeders.Render(seedStr) + " " +
+				styleLeechers.Render(leechStr) + " " +
+				styleFaint.Render(resStr) + "  " +
+				sourceTag(row.res, false)
+			if row.noisy {
 				line = styleFaint.Render(line)
 			}
 			return line
@@ -949,7 +1134,11 @@ func (a *App) resultDetail(width int) string {
 		quality = append(quality, row.tags.Codec)
 	}
 	noise := styleOK.Render("looks clean")
-	if reasons := rank.NoiseReasons(r.query, row.res.Title, row.tags, row.res.Seeders, row.res.KnownSeeders()); len(reasons) > 0 {
+	reasons := row.noiseReasons
+	if !row.computed {
+		reasons = rank.NoiseReasons(r.query, row.res.Title, row.tags, row.res.Seeders, row.res.KnownSeeders())
+	}
+	if len(reasons) > 0 {
 		noise = styleHealthMid.Render("check: " + strings.Join(reasons, ", "))
 	}
 	size := strings.TrimSpace(row.res.Size)
@@ -958,38 +1147,196 @@ func (a *App) resultDetail(width int) string {
 	} else if size == "" {
 		size = "size unknown"
 	}
+	tc := row.trackerCount
+	if !row.computed {
+		tc = row.res.TrackerCountFast()
+	}
 	lines = append(lines,
 		styleFg.Render(truncate(row.res.Title, width)),
 		truncate(fmt.Sprintf("%s  %s  %s  score %.1f", sourceCol(row.res, false), trust, strings.Join(quality, " · "), row.score), width),
-		truncate(fmt.Sprintf("S %s   L %s   %s   %s", reportedCount(row.res.Seeders, row.res.KnownSeeders()), reportedCount(row.res.Leechers, row.res.KnownLeechers()), size, magnetCell(row.res)), width),
-		truncate(noise+styleFaint.Render(" · "+plural(len(row.res.Trackers()), "tracker")), width),
+		truncate(fmt.Sprintf("S %s   L %s   %s   %s", reportedCount(row.res.Seeders, row.res.KnownSeeders()), reportedCount(row.res.Leechers, row.res.KnownLeechers()), size, magnetCellCount(row.res, tc)), width),
+		truncate(noise+styleFaint.Render(" · "+plural(tc, "tracker")), width),
 		truncate(r.rankingReason(row), width),
 	)
 	return strings.Join(lines, "\n")
 }
 
-// renderTitle pads/truncates and highlights fuzzy-matched runes.
+// renderTitle pads/truncates and highlights contiguous fuzzy-matched runes in
+// a single pass without per-rune style allocations.
 func (r *resultsModel) renderTitle(idx, width int) string {
-	title := truncate(r.rows[idx].res.Title, width)
-	pad := max(0, width-lipgloss.Width(title))
 	positions := r.matched[idx]
 	if len(positions) == 0 {
-		return title + strings.Repeat(" ", pad)
+		return fitPadRight(r.rows[idx].res.Title, width)
 	}
-	matchSet := make(map[int]bool, len(positions))
-	for _, p := range positions {
-		matchSet[p] = true
-	}
+	title := truncate(r.rows[idx].res.Title, width)
+	pad := max(0, width-fastWidth(title))
 	var b strings.Builder
-	for i, ru := range []rune(title) {
-		if matchSet[i] {
-			b.WriteString(styleMatch.Render(string(ru)))
+	b.Grow(len(title) + pad + len(positions)*4)
+	pi := 0
+	runeIdx := 0
+	inMatch := false
+	segStart := 0
+	for byteOff := range title {
+		for pi < len(positions) && positions[pi] < runeIdx {
+			pi++
+		}
+		isMatch := pi < len(positions) && positions[pi] == runeIdx
+		if byteOff == 0 {
+			inMatch = isMatch
+		} else if isMatch != inMatch {
+			if inMatch {
+				b.WriteString(styleMatch.Render(title[segStart:byteOff]))
+			} else {
+				b.WriteString(title[segStart:byteOff])
+			}
+			segStart = byteOff
+			inMatch = isMatch
+		}
+		runeIdx++
+	}
+	if segStart < len(title) {
+		if inMatch {
+			b.WriteString(styleMatch.Render(title[segStart:]))
 		} else {
-			b.WriteRune(ru)
+			b.WriteString(title[segStart:])
 		}
 	}
-	b.WriteString(strings.Repeat(" ", pad))
+	if pad > 0 {
+		b.WriteString(repeatSpace(pad))
+	}
 	return b.String()
+}
+
+func parseInfoHash20(hexHash string) ([20]byte, bool) {
+	var out [20]byte
+	if len(hexHash) != 40 {
+		return out, false
+	}
+	n, err := hex.Decode(out[:], []byte(hexHash))
+	return out, err == nil && n == 20
+}
+
+func (a *App) onSearchResultsClosed() tea.Cmd {
+	return tea.Batch(a.startTrackerScrapeCmd(), a.prefetchTopResultsCmd(3))
+}
+
+func (a *App) startTrackerScrapeCmd() tea.Cmd {
+	r := &a.results
+	if testing.Testing() || a.cfg == nil || a.proxyEnabled() || r.scrapeStarted || len(r.rows) == 0 {
+		return nil
+	}
+	hashes := make([][20]byte, 0, min(74, len(r.rows)))
+	for i := range r.rows {
+		if h, ok := parseInfoHash20(r.rows[i].hash); ok {
+			hashes = append(hashes, h)
+			if len(hashes) >= 74 {
+				break
+			}
+		}
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+	r.scrapeStarted = true
+	searchID := r.searchID
+	ctx := r.searchCtx
+	if ctx == nil {
+		ctx = a.lifecycleCtx()
+	}
+	return func() tea.Msg {
+		res := provider.ScrapeTrackers(ctx, hashes, provider.DefaultScrapeTrackers)
+		return trackerScrapeMsg{searchID: searchID, results: res}
+	}
+}
+
+func (a *App) canPrefetchMetadata() bool {
+	return !testing.Testing() && a.eng != nil && a.cfg != nil && !a.proxyEnabled() && a.cfg.MetadataCache.Enabled
+}
+
+func (a *App) selectedMagnet() string {
+	r := &a.results
+	if r.curated {
+		if r.pickWin.cursor >= 0 && r.pickWin.cursor < len(r.picks) {
+			it := r.picks[r.pickWin.cursor]
+			if it.row >= 0 && it.row < len(r.rows) {
+				return r.rows[it.row].res.Magnet
+			}
+		}
+		return ""
+	}
+	if r.grouped {
+		items := r.navItems()
+		if it, ok := currentItem(items, r.gwin.cursor); ok {
+			if res, ok := r.graphResultForItem(it); ok {
+				return res.Magnet
+			}
+		}
+		return ""
+	}
+	if r.win.cursor >= 0 && r.win.cursor < len(r.visible) {
+		return r.rows[r.visible[r.win.cursor]].res.Magnet
+	}
+	return ""
+}
+
+func (a *App) maybeScheduleHoverPrefetch() tea.Cmd {
+	if !a.canPrefetchMetadata() {
+		return nil
+	}
+	magnet := a.selectedMagnet()
+	if magnet == "" {
+		return nil
+	}
+	r := &a.results
+	if r.prefetched != nil && r.prefetched[magnet] {
+		return nil
+	}
+	r.hoverSeq++
+	seq := r.hoverSeq
+	searchID := r.searchID
+	return tea.Tick(200*time.Millisecond, func(time.Time) tea.Msg {
+		return prefetchHoverMsg{searchID: searchID, seq: seq, magnet: magnet}
+	})
+}
+
+func (a *App) prefetchTopResultsCmd(limit int) tea.Cmd {
+	r := &a.results
+	if !a.canPrefetchMetadata() || r.topPrefetched || limit <= 0 || len(r.visible) == 0 {
+		return nil
+	}
+	if r.prefetched == nil {
+		r.prefetched = make(map[string]bool)
+	}
+	magnets := make([]string, 0, limit)
+	for _, idx := range r.visible {
+		m := r.rows[idx].res.Magnet
+		if m == "" || r.prefetched[m] {
+			continue
+		}
+		r.prefetched[m] = true
+		magnets = append(magnets, m)
+		if len(magnets) >= limit {
+			break
+		}
+	}
+	if len(magnets) == 0 {
+		return nil
+	}
+	r.topPrefetched = true
+	ctx := r.searchCtx
+	if ctx == nil {
+		ctx = a.lifecycleCtx()
+	}
+	eng := a.eng
+	return func() tea.Msg {
+		for _, m := range magnets {
+			if ctx.Err() != nil {
+				break
+			}
+			eng.PrefetchMetadata(ctx, m)
+		}
+		return nil
+	}
 }
 
 // statusLine leads with a clear result count, then per-provider chips. A
