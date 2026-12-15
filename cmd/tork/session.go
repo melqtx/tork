@@ -9,11 +9,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/term"
 	"github.com/melqtx/tork/internal/aggregator"
 	"github.com/melqtx/tork/internal/config"
@@ -24,6 +24,7 @@ import (
 	"github.com/melqtx/tork/internal/session"
 	"github.com/melqtx/tork/internal/state"
 	"github.com/melqtx/tork/internal/tui"
+	"github.com/muesli/termenv"
 )
 
 func loadSessionConfig(dir string, readOnly bool) (*config.Config, error) {
@@ -61,12 +62,92 @@ func sessionBuild() string {
 	return resolveVersion() + ":" + strconv.FormatInt(fi.Size(), 10) + ":" + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
 }
 
-func ensureSession(cfg *config.Config, evil bool) error {
-	if _, err := session.Control(cfg.Dir(), "status"); err == nil {
-		return nil
-	} else if !sessionUnavailable(err) {
-		return err
+const sessionStartTimeout = 12 * time.Second
+
+// detectTerminalAppearance determines the terminal's color profile and dark
+// background preference solely from environment variables. Avoiding synchronous
+// OSC 11 queries eliminates the 50-500ms startup stall on tmux, SSH, and slow
+// terminals.
+func detectTerminalAppearance() (termenv.Profile, bool) {
+	return detectColorProfile(), detectDarkBackground()
+}
+
+func detectColorProfile() termenv.Profile {
+	if v, ok := os.LookupEnv("NO_COLOR"); ok && v != "" {
+		return termenv.Ascii
 	}
+	cliColorForce := strings.TrimSpace(os.Getenv("CLICOLOR_FORCE"))
+	forced := cliColorForce != "" && cliColorForce != "0"
+	if !forced && strings.TrimSpace(os.Getenv("CLICOLOR")) == "0" {
+		return termenv.Ascii
+	}
+
+	termName := strings.ToLower(strings.TrimSpace(os.Getenv("TERM")))
+	if !forced && termName == "dumb" {
+		return termenv.Ascii
+	}
+
+	colorTerm := strings.ToLower(strings.TrimSpace(os.Getenv("COLORTERM")))
+	if colorTerm == "truecolor" || colorTerm == "24bit" ||
+		strings.Contains(colorTerm, "truecolor") || strings.Contains(colorTerm, "24bit") {
+		return termenv.TrueColor
+	}
+
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TERM_PROGRAM"))) {
+	case "iterm.app", "wezterm", "ghostty", "vscode", "hyper", "alacritty", "kitty", "rio", "warpterminal", "tabby", "mintty":
+		return termenv.TrueColor
+	case "apple_terminal":
+		return termenv.ANSI256
+	}
+
+	switch {
+	case strings.Contains(termName, "direct"),
+		strings.Contains(termName, "truecolor"),
+		strings.Contains(termName, "24bit"),
+		strings.HasPrefix(termName, "xterm-kitty"),
+		strings.HasPrefix(termName, "xterm-ghostty"),
+		strings.HasPrefix(termName, "alacritty"),
+		strings.HasPrefix(termName, "wezterm"),
+		strings.HasPrefix(termName, "foot"),
+		strings.HasPrefix(termName, "rio"):
+		return termenv.TrueColor
+	case strings.Contains(termName, "256color"), strings.Contains(termName, "256"):
+		return termenv.ANSI256
+	case strings.Contains(termName, "color"),
+		strings.Contains(termName, "ansi"),
+		strings.Contains(termName, "xterm"),
+		strings.Contains(termName, "screen"),
+		strings.Contains(termName, "tmux"),
+		strings.Contains(termName, "rxvt"),
+		strings.Contains(termName, "vt100"),
+		strings.Contains(termName, "linux"):
+		return termenv.ANSI
+	case forced:
+		return termenv.ANSI
+	case termName == "":
+		return termenv.Ascii
+	default:
+		return termenv.ANSI
+	}
+}
+
+func detectDarkBackground() bool {
+	raw := strings.TrimSpace(os.Getenv("COLORFGBG"))
+	if raw == "" {
+		return true
+	}
+	parts := strings.Split(raw, ";")
+	bg, err := strconv.Atoi(strings.TrimSpace(parts[len(parts)-1]))
+	if err != nil || bg < 0 {
+		return true
+	}
+	if bg <= 15 {
+		return bg <= 6 || bg == 8
+	}
+	return true
+}
+
+func startSessionDaemon(cfg *config.Config, evil bool) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -75,32 +156,45 @@ func ensureSession(cfg *config.Config, evil bool) error {
 	if evil {
 		args = append(args, "--evil")
 	}
-	if err := session.Start(exe, cfg.Dir(), args); err != nil {
+	if err := session.StartReady(exe, cfg.Dir(), args, sessionStartTimeout); err != nil {
+		// If a concurrent launcher won the race while we were starting, the
+		// worker may already be serving even though our child exited early.
+		if _, statusErr := session.Control(cfg.Dir(), "status"); statusErr == nil {
+			return nil
+		}
+		return fmt.Errorf("could not start the background session; close any older foreground tork first and check %s", filepath.Join(cfg.Dir(), "session", "worker.log"))
+	}
+	return nil
+}
+
+func ensureSession(cfg *config.Config, evil bool) error {
+	if _, err := session.Control(cfg.Dir(), "status"); err == nil {
+		return nil
+	} else if !sessionUnavailable(err) {
 		return err
 	}
-	deadline := time.Now().Add(12 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := session.Control(cfg.Dir(), "status"); err == nil {
-			return nil
-		} else if !sessionUnavailable(err) {
-			return err
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("could not start the background session; close any older foreground tork first and check %s", filepath.Join(cfg.Dir(), "session", "worker.log"))
+	return startSessionDaemon(cfg, evil)
 }
 
 func runSessionUI(cfg *config.Config, target *intake.Target, downloadOverride string, evil bool) error {
-	if err := ensureSession(cfg, evil); err != nil {
-		return err
-	}
 	w, h, _ := term.GetSize(os.Stdout.Fd())
-	client, err := session.Attach(cfg.Dir(), session.Launch{
+	profile, dark := detectTerminalAppearance()
+	launch := session.Launch{
 		Target: target, DownloadDir: downloadOverride, Evil: evil, Build: sessionBuild(),
-		Width: w, Height: h, ColorProfile: int(lipgloss.ColorProfile()), Dark: lipgloss.HasDarkBackground(),
-	})
+		Width: w, Height: h, ColorProfile: int(profile), Dark: dark,
+	}
+	client, err := session.Attach(cfg.Dir(), launch)
 	if err != nil {
-		return err
+		if !sessionUnavailable(err) {
+			return err
+		}
+		if err := startSessionDaemon(cfg, evil); err != nil {
+			return err
+		}
+		client, err = session.Attach(cfg.Dir(), launch)
+		if err != nil {
+			return err
+		}
 	}
 	info, err := client.Run(tea.WithAltScreen())
 	if info != "" {
@@ -124,11 +218,14 @@ func runSessionDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	ln, cleanup, err := session.Listen(cfg.Dir())
-	if err != nil {
-		return err
-	}
-	defer cleanup() // socket/lock remain owned until the engine has closed
+	// Register cleanup before engine.New so on shutdown the socket and lock
+	// stay owned until eng.Close() releases the piece database.
+	var cleanup func()
+	defer func() {
+		if cleanup != nil {
+			cleanup()
+		}
+	}()
 	legacyDir := cfg.DownloadDir
 	if *dlDir != "" {
 		if err := cfg.OverrideDownloadDir(*dlDir); err != nil {
@@ -174,6 +271,11 @@ func runSessionDaemon(args []string) error {
 		Checkpoint: app.CheckpointSession,
 		Status:     app.SessionStatus,
 	}
+	ln, cleanupFn, err := session.Listen(cfg.Dir())
+	if err != nil {
+		return err
+	}
+	cleanup = cleanupFn
 	return session.Serve(ctx, ln, app, hooks)
 }
 
@@ -202,15 +304,21 @@ func runSessionControl(op string, args []string) error {
 		fmt.Printf("Background session running (PID %d) · %s\n", frame.PID, frame.Info)
 		return nil
 	}
-	// The listener can close before the engine releases its piece database.
-	// The owner removes this socket only after that final shutdown finishes.
+	// Serve holds the stop reply until program shutdown and checkpoint finish;
+	// check immediately for socket removal, with a tight 5ms fallback while
+	// eng.Close() releases its piece database and unlinks ui.sock.
+	sockPath := filepath.Join(cfg.Dir(), "session", "ui.sock")
+	if _, err := os.Lstat(sockPath); os.IsNotExist(err) {
+		fmt.Println(frame.Info)
+		return nil
+	}
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Lstat(filepath.Join(cfg.Dir(), "session", "ui.sock")); os.IsNotExist(err) {
+		time.Sleep(5 * time.Millisecond)
+		if _, err := os.Lstat(sockPath); os.IsNotExist(err) {
 			fmt.Println(frame.Info)
 			return nil
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
 	return errors.New("session is still shutting down; wait before restarting")
 }

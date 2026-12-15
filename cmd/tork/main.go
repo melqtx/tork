@@ -6,11 +6,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -323,6 +326,11 @@ func probeEngine(cfg *config.Config) (int, error) {
 // giving resumed torrents time to find peers.
 const healthWarmup = 45 * time.Second
 
+// healthStopTimeout bounds how long shutdown waits for an in-flight health
+// probe to unwind after cancellation, so a wedged HTTP provider cannot hang
+// tork exit indefinitely.
+var healthStopTimeout = 2 * time.Second
+
 // maybeCheckHealth runs the scheduled health check in the background when it is
 // due, so a long-lived TUI session records one datapoint a day without ever
 // blocking startup. The warmup delay gives resumed torrents time to connect to
@@ -360,13 +368,22 @@ func maybeCheckHealth(parent context.Context, cfg *config.Config, store *health.
 	}()
 	return func() {
 		cancel()
-		<-done
+		timer := time.NewTimer(healthStopTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 	}
 }
 
 // runAutopilot searches, picks the best downloads for an intent, and either
 // queues them (handing off to the downloads TUI) or plans them (--dry-run).
 func runAutopilot(args []string) error {
+	return runAutopilotWith(args, enabledProviders, os.Stdout)
+}
+
+func runAutopilotWith(args []string, loadProviders func(*config.Config) []provider.Provider, out io.Writer) error {
 	fs := flag.NewFlagSet("autopilot", flag.ContinueOnError)
 	maxN := fs.Int("n", 0, "max downloads (overrides config)")
 	dryRun := fs.Bool("dry-run", false, "plan only; don't download")
@@ -401,25 +418,64 @@ func runAutopilot(args []string) error {
 		}
 	}
 
+	// --headless controls output, not consent: it still confirms on a
+	// terminal and still requires --yes everywhere else. Check this before
+	// opening the engine or piece database.
+	var confirm func(autopilot.Plan) bool
+	if !*dryRun && !*yes {
+		if !term.IsTerminal(os.Stdin.Fd()) {
+			return errors.New("autopilot needs confirmation; rerun with --yes for non-interactive use")
+		}
+		confirm = confirmAutopilot
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
 	legacyDownloadDir := cfg.DownloadDir
 	if *dlDir != "" {
-		if err := cfg.OverrideDownloadDir(*dlDir); err != nil {
+		if *dryRun {
+			cfg.SetDownloadDir(*dlDir)
+		} else if err := cfg.OverrideDownloadDir(*dlDir); err != nil {
 			return err
 		}
 	}
+	st, err := state.Load(cfg.StatePath())
+	if err != nil {
+		return err
+	}
+
+	providers := loadProviders(cfg)
+	agg := aggregator.New(providers, cfg.SearchTimeout(), 2).
+		WithFilter(provider.ContentFilter{HideNSFW: cfg.HideNSFW})
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	opts := autopilot.Options{
+		DryRun: *dryRun, MaxDownloads: *maxN,
+		MaxSizeBytes: maxSizeBytes, Categories: allowedCategories,
+		Confirm: confirm,
+	}
+	if *minSeeders >= 0 {
+		opts.MinSeeders = *minSeeders
+		opts.OverrideMinSeeders = true
+	}
+
+	// Dry-run never needs the torrent engine or piece completion DB, so it
+	// runs cleanly even while a background tork session owns the transfers.
+	if *dryRun {
+		dep := autopilot.Deps{Cfg: cfg, Agg: agg, State: st, Providers: providers, Out: out}
+		_, err := dep.Execute(ctx, raw, opts)
+		return err
+	}
+
 	eng, err := engine.New(cfg)
 	if err != nil {
 		return err
 	}
 	defer eng.Close()
-	st, err := state.Load(cfg.StatePath())
-	if err != nil {
-		return err
-	}
 	resumeAll(eng, st, cfg, legacyDownloadDir)
 
 	// See run(): evil mode only changes the default for downloads queued this
@@ -428,41 +484,18 @@ func runAutopilot(args []string) error {
 		cfg.SeedAfterComplete = false
 	}
 
-	providers := enabledProviders(cfg)
-	agg := aggregator.New(providers, cfg.SearchTimeout(), 2).
-		WithFilter(provider.ContentFilter{HideNSFW: cfg.HideNSFW})
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
-	dep := autopilot.Deps{Cfg: cfg, Agg: agg, Eng: eng, State: st, Providers: providers, Out: os.Stdout}
-	opts := autopilot.Options{
-		DryRun: *dryRun, MaxDownloads: *maxN,
-		MaxSizeBytes: maxSizeBytes, Categories: allowedCategories,
-	}
-	if *minSeeders >= 0 {
-		opts.MinSeeders = *minSeeders
-		opts.OverrideMinSeeders = true
-	}
-	// --headless controls output, not consent: it still confirms on a
-	// terminal and still requires --yes everywhere else.
-	if !*dryRun && !*yes {
-		if !term.IsTerminal(os.Stdin.Fd()) {
-			return errors.New("autopilot needs confirmation; rerun with --yes for non-interactive use")
-		}
-		opts.Confirm = confirmAutopilot
-	}
+	dep := autopilot.Deps{Cfg: cfg, Agg: agg, Eng: eng, State: st, Providers: providers, Out: out}
 	plan, err := dep.Execute(ctx, raw, opts)
 	if err != nil {
 		return err
 	}
-	if *dryRun || plan.Queued == 0 {
+	if plan.Queued == 0 {
 		return nil
 	}
 
 	store := health.Open(cfg.HealthPath())
 	if *headless {
-		autopilot.RunHeadless(ctx, eng, os.Stdout)
+		autopilot.RunHeadless(ctx, eng, out)
 		// Headless runs exit as soon as downloads finish, so a warmup delay
 		// would usually outlive the process. Sample immediately: the swarms
 		// were just active, and the providers were just exercised. A ctx that
@@ -611,37 +644,63 @@ func resolveOpenTarget(args []string, explicitURL string) (*intake.Target, error
 
 // resumeAll re-adds persisted downloads; bolt piece completion (torrents) and
 // .part files (direct downloads) make this a verification pass, not a
-// re-download.
+// re-download. Independent entries are normalized, stat-checked, and re-added
+// concurrently across a bounded worker pool so large state files start fast.
 func resumeAll(eng *engine.Engine, st *state.State, cfg *config.Config, legacyDownloadDir string) {
-	for i := range st.Entries {
-		e := &st.Entries[i]
+	n := len(st.Entries)
+	if n == 0 {
+		return
+	}
+	defaultSeed := cfg.SeedAfterComplete
+	resumeOne := func(e *state.Entry) {
 		normalizeEntryPaths(e, legacyDownloadDir)
 		if e.Paused || e.NeedsRelink {
-			continue
+			return
 		}
-		seed := e.SeedEnabled(cfg.SeedAfterComplete)
+		seed := e.SeedEnabled(defaultSeed)
 		if e.Done {
-			if !entryDataPresent(*e) {
-				continue
-			}
-			if !seed {
-				continue
+			if !seed || !entryDataPresent(*e) {
+				return
 			}
 		}
 		opts := engine.AddOptions{DownloadDir: e.DownloadDir, Excluded: e.Excluded, Seed: &seed}
 		if strings.HasPrefix(e.Magnet, "http://") || strings.HasPrefix(e.Magnet, "https://") {
 			checksum, err := entryChecksum(*e)
 			if err != nil {
-				continue
+				return
 			}
-			eng.AddDirectDownloadWithOptions(engine.DirectDownload{
+			_, _ = eng.AddDirectDownloadWithOptions(engine.DirectDownload{
 				URL: e.Magnet, Name: e.Name, Checksum: checksum, ExpectedSize: e.ExpectedSize,
 				LockToOrigin: e.LockToOrigin,
 			}, opts) // best-effort; failures surface in UI
-			continue
+			return
 		}
-		eng.AddWithOptions(e.Magnet, opts) // best-effort; failures surface in UI
+		_, _ = eng.AddWithOptions(e.Magnet, opts) // best-effort; failures surface in UI
 	}
+
+	if n == 1 {
+		resumeOne(&st.Entries[0])
+		return
+	}
+
+	const maxResumeWorkers = 4
+	workers := min(n, maxResumeWorkers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				resumeOne(&st.Entries[i])
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func entryChecksum(e state.Entry) (engine.Checksum, error) {
