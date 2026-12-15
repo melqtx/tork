@@ -11,6 +11,7 @@ import (
 
 	"github.com/melqtx/tork/internal/intake"
 	"github.com/melqtx/tork/internal/provider"
+	"github.com/melqtx/tork/internal/rank"
 )
 
 // homeDest is a destination on the front-page menu.
@@ -186,8 +187,13 @@ func (a *App) startSearch(query string) tea.Cmd {
 	}
 	a.cancelResolve()
 	a.agg, a.nextAgg = agg, nil
-	ctx, cancel := context.WithCancel(context.Background())
-	resultCh, statusCh := a.agg.Search(ctx, query)
+	pq := rank.PrepareQuery(query)
+	upstreamQuery := pq.CleanQuery
+	if upstreamQuery == "" {
+		upstreamQuery = query
+	}
+	ctx, cancel := context.WithCancel(a.lifecycleCtx())
+	resultCh, statusCh := a.agg.Search(ctx, upstreamQuery)
 	a.searchSeq++
 
 	prefs := a.results.pickPrefs
@@ -195,9 +201,18 @@ func (a *App) startSearch(query string) tea.Cmd {
 	a.results = newResultsModel(a.cfg.Ranking)
 	a.results.browser = true
 	a.results.category, a.results.hideDead, a.results.sort = category, hideDead, sort
+	a.results.lastSort = sort
 	a.results.pickPrefs = prefs
 	a.results.searchID = a.searchSeq
 	a.results.query = query
+	a.results.lastQuery = query
+	a.results.preparedQuery = pq
+	a.results.preparedQueryReady = true
+	if pq.StructuredFilter != "" {
+		a.results.filterIn.SetValue(pq.StructuredFilter)
+		a.results.filterCommitted = true
+	}
+	a.results.searchCtx = ctx
 	a.results.cancel = cancel
 	a.results.resultCh = resultCh
 	a.results.statusCh = statusCh
@@ -268,7 +283,7 @@ func (a *App) homeMenuView() string {
 	for i, d := range menu {
 		name := padRight(d.name, 16)
 		if a.search.menuFocused && i == a.search.menu {
-			rows[i] = styleBrand.Render("→ ") + styleFg.Bold(true).Render(name) + " " + styleDim.Render(descs[d.screen])
+			rows[i] = styleBrand.Render("→ ") + styleFgBold.Render(name) + " " + styleDim.Render(descs[d.screen])
 		} else {
 			rows[i] = styleFaint.Render("  ") + styleDim.Render(name) + " " + styleFaint.Render(descs[d.screen])
 		}

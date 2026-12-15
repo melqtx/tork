@@ -50,19 +50,32 @@ func renderWindow(w *listWindow, total, visible, width int, render func(i int, s
 	start, end := w.clamp(total, visible)
 	rowWidth := max(0, width-1) // every row reserves one display cell for its gutter
 	var b strings.Builder
+	b.Grow(visible * (width + 24))
+	rowsWritten := 0
 	for i := start; i < end; i++ {
-		content := truncate(render(i, i == w.cursor), rowWidth)
-		if i == w.cursor {
+		if rowsWritten > 0 {
+			b.WriteByte('\n')
+		}
+		selected := i == w.cursor
+		content := render(i, selected)
+		if selected {
 			// Apply one style across the gutter, columns and padding. Inline
 			// cell colors must not reset the background partway through the row.
-			b.WriteString(styleSelected.Render("▍" + padRight(ansi.Strip(content), rowWidth)))
+			if strings.IndexByte(content, '\x1b') >= 0 {
+				content = ansi.Strip(content)
+			}
+			b.WriteString(styleSelected.Render("▍" + fitPadRight(content, rowWidth)))
 		} else {
-			b.WriteString(" " + padRight(content, rowWidth))
+			b.WriteByte(' ')
+			b.WriteString(fitPadRight(content, rowWidth))
 		}
-		b.WriteString("\n")
+		rowsWritten++
 	}
-	for i := end - start; i < visible; i++ {
-		b.WriteString("\n")
+	for rowsWritten < visible {
+		if rowsWritten > 0 {
+			b.WriteByte('\n')
+		}
+		rowsWritten++
 	}
-	return strings.TrimSuffix(b.String(), "\n")
+	return b.String()
 }

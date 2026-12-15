@@ -2,11 +2,9 @@ package tui
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/melqtx/tork/internal/rank"
 )
 
@@ -61,7 +59,7 @@ func (r *resultsModel) rebuildPicks() {
 	}
 	oldOffset := r.pickWin.offset
 	grouped := r.resolutionPicks()
-	groups := map[rank.Resolution][]int{}
+	var groups [6][]int
 	for _, idx := range r.visible {
 		res := rank.ResUnknown
 		if grouped {
@@ -69,13 +67,14 @@ func (r *resultsModel) rebuildPicks() {
 		}
 		groups[res] = append(groups[res], idx)
 	}
-	r.picks = nil
+	r.picks = r.picks[:0]
 	for _, res := range resolutionOrder {
 		indices := groups[res]
 		if len(indices) == 0 {
 			continue
 		}
-		sort.SliceStable(indices, func(i, j int) bool { return r.pickBetter(indices[i], indices[j]) })
+		// r.visible is already sorted by r.betterThan, and appending in visible
+		// order preserves that exact ordering without re-sorting.
 		if grouped {
 			r.picks = append(r.picks, pickItem{row: -1, resolution: res, label: fmt.Sprintf("%s · %s", resolutionName(res), plural(len(indices), "release"))})
 		}
@@ -83,16 +82,20 @@ func (r *resultsModel) rebuildPicks() {
 		if grouped && !r.pickExpanded[res] && limit > 3 {
 			limit = 3
 		}
-		shown := append([]int(nil), indices[:limit]...)
+		pinnedOverride := -1
 		if r.pickPinned && oldKey != "" && limit < len(indices) {
 			for _, idx := range indices[limit:] {
 				if rowIdentity(r.rows[idx]) == oldKey {
-					shown[len(shown)-1] = idx
+					pinnedOverride = idx
 					break
 				}
 			}
 		}
-		for _, idx := range shown {
+		for i := 0; i < limit; i++ {
+			idx := indices[i]
+			if pinnedOverride >= 0 && i == limit-1 {
+				idx = pinnedOverride
+			}
 			r.picks = append(r.picks, pickItem{row: idx, resolution: res, key: rowIdentity(r.rows[idx])})
 		}
 		if grouped && len(indices) > 3 {
@@ -149,18 +152,24 @@ func (a *App) updatePickKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
 		r.movePick(-1, a.pickRows())
+		return a, a.maybeScheduleHoverPrefetch()
 	case "down", "j":
 		r.movePick(1, a.pickRows())
+		return a, a.maybeScheduleHoverPrefetch()
 	case "pgup":
 		r.movePick(-a.pickRows(), a.pickRows())
+		return a, a.maybeScheduleHoverPrefetch()
 	case "pgdown":
 		r.movePick(a.pickRows(), a.pickRows())
+		return a, a.maybeScheduleHoverPrefetch()
 	case "g", "home":
 		r.pickWin.home()
 		r.movePick(0, a.pickRows())
+		return a, a.maybeScheduleHoverPrefetch()
 	case "G", "end":
 		r.pickWin.end(len(r.picks), a.pickRows())
 		r.movePick(0, a.pickRows())
+		return a, a.maybeScheduleHoverPrefetch()
 	case "enter", "D", "Y":
 		if r.pickWin.cursor >= len(r.picks) {
 			return a, nil
@@ -249,16 +258,20 @@ func (a *App) viewPicks() string {
 		}
 		return a.chrome("results · "+r.query, body+"\n"+styleDim.Render(label), a.keyStrip(a.helpBudget(w)))
 	}
-	body += " " + releaseHeader(w-1) + "\n"
+	lay := newReleaseLayout(w - 1)
+	body += " " + lay.render("Release", "Details", "Size", "Availability", true) + "\n"
 	body += renderWindow(&r.pickWin, len(r.picks), a.pickRows(), w, func(i int, selected bool) string {
 		it := r.picks[i]
 		if it.row == -1 {
 			return styleTitle.Render(it.label)
 		}
 		if it.row == -2 {
+			if selected {
+				return "  " + it.label
+			}
 			return styleDim.Render("  " + it.label)
 		}
-		return renderReleaseRow(r.rows[it.row], w-1)
+		return renderReleaseRowWith(lay, r.rows[it.row], selected)
 	})
 	if a.bodyHeight() < 10 {
 		return a.chrome("results · "+r.query, body, a.keyStrip(a.helpBudget(w)))
@@ -284,7 +297,7 @@ func (a *App) viewPicks() string {
 func detailRule(label string, width int) string {
 	label = truncate(label, width)
 	line := styleKey.Render(label)
-	if remaining := width - lipgloss.Width(label) - 2; remaining > 0 {
+	if remaining := width - fastWidth(label) - 2; remaining > 0 {
 		line += "  " + rule(remaining)
 	}
 	return truncate(line, width)

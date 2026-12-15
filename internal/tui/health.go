@@ -63,11 +63,12 @@ func (a *App) runHealthCheck() tea.Cmd {
 		agg = a.nextAgg
 	}
 	providers, timeout := agg.Providers(), a.cfg.SearchTimeout()
+	baseCtx := a.lifecycleCtx()
 	return func() (msg tea.Msg) {
 		defer guard(&msg, func(r any) tea.Msg {
 			return healthDoneMsg{err: fmt.Errorf("health check panicked: %v", r)}
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
 		defer cancel()
 		_, err := health.Run(ctx, health.KindManual, providers, a.eng.Snapshots(), timeout, a.health)
 		return healthDoneMsg{err: err}
@@ -76,6 +77,7 @@ func (a *App) runHealthCheck() tea.Cmd {
 
 func (a *App) onHealthDone(msg healthDoneMsg) tea.Cmd {
 	a.compass.probing = false
+	a.invalidateSourceCache()
 	if msg.err != nil {
 		return a.showError("health check failed: " + msg.err.Error())
 	}
@@ -92,7 +94,7 @@ func (a *App) updateHealth(msg tea.Msg) (tea.Model, tea.Cmd) {
 	rows := a.compassRows()
 	switch key.String() {
 	case "q":
-		return a, tea.Quit
+		return a, a.quit()
 	case "esc":
 		a.screen = c.from
 		return a, nil

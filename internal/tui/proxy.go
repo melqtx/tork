@@ -55,8 +55,9 @@ func (a *App) startProxyCheck(now time.Time) tea.Cmd {
 	if check == nil {
 		check = defaultProxyChecker
 	}
+	baseCtx := a.lifecycleCtx()
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 		defer cancel()
 		egress, err := check(ctx, runtime)
 		return proxyCheckMsg{isTor: egress.IsTor, err: err}

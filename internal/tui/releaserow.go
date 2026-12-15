@@ -1,8 +1,8 @@
 package tui
 
 import (
-	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -31,53 +31,72 @@ func readableReleaseTitle(raw string) string {
 	return title
 }
 func releaseQuality(row scoredRow) string {
-	parts := []string{}
-	if res := row.tags.Resolution.String(); res != "" {
-		parts = append(parts, res)
+	var b strings.Builder
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(s)
 	}
-	if s := row.tags.Source.String(); s != "" {
-		parts = append(parts, s)
-	}
-	if row.tags.Codec != "" {
-		parts = append(parts, row.tags.Codec)
-	}
+	add(row.tags.Resolution.String())
+	add(row.tags.Source.String())
+	add(row.tags.Codec)
 	if row.tags.DV {
-		parts = append(parts, "DV")
+		add("DV")
 	} else if row.tags.HDR {
-		parts = append(parts, "HDR")
+		add("HDR")
 	}
-	if len(parts) == 0 {
+	if b.Len() == 0 {
 		if row.res.Category != "" {
 			return row.res.Category
 		}
 		return sourceTag(row.res, true)
 	}
-	return strings.Join(parts, " ")
+	return b.String()
 }
+
+func rowReadableTitle(row scoredRow) string {
+	if row.computed {
+		return row.readableTitle
+	}
+	return readableReleaseTitle(row.res.Title)
+}
+
 func renderReleaseRow(row scoredRow, width int) string {
-	l := newReleaseLayout(width)
+	return renderReleaseRowWith(newReleaseLayout(width), row, false)
+}
+
+func renderReleaseRowWith(l releaseLayout, row scoredRow, plain bool) string {
 	size := "size ?"
 	if row.res.SizeBytes > 0 {
 		size = humanBytes(row.res.SizeBytes)
 	}
-	availability := fmt.Sprintf("%s seeds", reportedCount(row.res.Seeders, row.res.KnownSeeders()))
+	var availability string
 	if !row.res.KnownSeeders() {
 		availability = "seeds ?"
 	} else if row.res.Seeders <= 0 {
 		availability = "no seeds"
+	} else {
+		availability = strconv.Itoa(row.res.Seeders) + " seeds"
 	}
 	quality := releaseQuality(row)
 	if quality == "source unknown" {
 		quality = "—"
 	}
-	return l.render(readableReleaseTitle(row.res.Title), quality, size, availability, false)
+	return l.renderStyled(rowReadableTitle(row), quality, size, availability, false, plain)
 }
 
 func reportedCount(n int, known bool) string {
 	if !known {
 		return "?"
 	}
-	return fmt.Sprint(max(0, n))
+	if n < 0 {
+		return "0"
+	}
+	return strconv.Itoa(n)
 }
 
 // The header and every release use the same grid. Drop optional columns on
@@ -102,23 +121,43 @@ func newReleaseLayout(width int) releaseLayout {
 }
 
 func (l releaseLayout) render(title, quality, size, seeds string, header bool) string {
-	parts := []string{padRight(truncate(title, l.title), l.title)}
+	return l.renderStyled(title, quality, size, seeds, header, false)
+}
+
+func (l releaseLayout) renderStyled(title, quality, size, seeds string, header, plain bool) string {
+	col0 := fitPadRight(title, l.title)
+	var rest strings.Builder
+	addRest := func(cell string) {
+		if rest.Len() > 0 {
+			rest.WriteString("  ")
+		}
+		rest.WriteString(cell)
+	}
 	if l.quality > 0 {
-		parts = append(parts, padRight(truncate(quality, l.quality), l.quality))
+		addRest(fitPadRight(quality, l.quality))
 	}
 	if l.size > 0 {
-		parts = append(parts, padLeft(truncate(size, l.size), l.size))
+		addRest(fitPadLeft(size, l.size))
 	}
 	if l.seeds > 0 {
-		parts = append(parts, padLeft(truncate(seeds, l.seeds), l.seeds))
+		addRest(fitPadLeft(seeds, l.seeds))
 	}
 	if header {
-		return styleFaint.Render(strings.Join(parts, "  "))
+		if rest.Len() == 0 {
+			return styleFaint.Render(col0)
+		}
+		return styleFaint.Render(col0 + "  " + rest.String())
+	}
+	if plain {
+		if rest.Len() == 0 {
+			return col0
+		}
+		return col0 + "  " + rest.String()
 	}
 	// Keep titles bright while the supporting columns recede.
-	line := styleFg.Render(parts[0])
-	if len(parts) > 1 {
-		line += "  " + styleDim.Render(strings.Join(parts[1:], "  "))
+	line := styleFg.Render(col0)
+	if rest.Len() > 0 {
+		line += "  " + styleDim.Render(rest.String())
 	}
 	return line
 }

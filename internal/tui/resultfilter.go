@@ -104,10 +104,18 @@ func parseFilterToken(token string) (func(scoredRow) bool, bool, error) {
 	}
 	key, value, ok := strings.Cut(raw, ":")
 	if !ok {
+		if negated && len(raw) > 0 {
+			term := strings.ToLower(strings.Trim(raw, `"`))
+			if term != "" {
+				return func(row scoredRow) bool {
+					return !strings.Contains(strings.ToLower(row.res.Title), term)
+				}, true, nil
+			}
+		}
 		return nil, false, nil
 	}
 	key = strings.ToLower(key)
-	value = strings.ToLower(value)
+	value = strings.ToLower(strings.Trim(value, `"`))
 
 	var predicate func(scoredRow) bool
 	var err error
@@ -151,6 +159,70 @@ func parseFilterToken(token string) (func(scoredRow) bool, bool, error) {
 		} else {
 			predicate = func(row scoredRow) bool {
 				return strings.Contains(strings.ToLower(row.res.Category), value)
+			}
+		}
+	case "year":
+		if len(value) != 4 {
+			err = fmt.Errorf("year needs 4 digits, like year:2024")
+		} else {
+			want := value
+			predicate = func(row scoredRow) bool {
+				y := row.year
+				if !row.computed {
+					_, y = rank.SplitTitle(row.res.Title)
+				}
+				return y == want
+			}
+		}
+	case "season":
+		v := strings.TrimPrefix(value, "s")
+		n, parseErr := strconv.Atoi(v)
+		if parseErr != nil || n <= 0 {
+			err = fmt.Errorf("invalid season %q", value)
+		} else {
+			predicate = func(row scoredRow) bool {
+				return row.tags.Season == n || (row.tags.SeasonEnd > 0 && row.tags.Season <= n && n <= row.tags.SeasonEnd)
+			}
+		}
+	case "ep":
+		v := strings.TrimPrefix(value, "e")
+		n, parseErr := strconv.Atoi(v)
+		if parseErr != nil || n <= 0 {
+			err = fmt.Errorf("invalid episode %q", value)
+		} else {
+			predicate = func(row scoredRow) bool {
+				return row.tags.Episode == n || (row.tags.EpisodeEnd > 0 && row.tags.Episode <= n && n <= row.tags.EpisodeEnd)
+			}
+		}
+	case "group":
+		if value == "" {
+			err = fmt.Errorf("group needs a release group")
+		} else {
+			want := value
+			predicate = func(row scoredRow) bool {
+				grp := row.releaseGroup
+				if !row.computed {
+					grp = rank.ReleaseGroup(row.res.Title)
+				}
+				return strings.EqualFold(grp, want)
+			}
+		}
+	case "audio":
+		if value == "" {
+			err = fmt.Errorf("audio needs a format")
+		} else {
+			want := value
+			predicate = func(row scoredRow) bool {
+				return row.tags.Audio != "" && strings.Contains(strings.ToLower(row.tags.Audio), want)
+			}
+		}
+	case "lang":
+		if value == "" {
+			err = fmt.Errorf("lang needs a language")
+		} else {
+			want := value
+			predicate = func(row scoredRow) bool {
+				return strings.Contains(strings.ToLower(row.res.Title), want)
 			}
 		}
 	case "is":
@@ -269,9 +341,14 @@ func resolutionFilter(value string) (func(scoredRow) bool, error) {
 	return func(row scoredRow) bool { return row.tags.Resolution == want }, nil
 }
 
+var (
+	sourceReplacer = strings.NewReplacer("-", "", "_", "", ".", "")
+	codecReplacer  = strings.NewReplacer(".", "", "-", "")
+)
+
 func sourceFilter(value string) (func(scoredRow) bool, error) {
 	var want rank.Source
-	switch strings.NewReplacer("-", "", "_", "", ".", "").Replace(value) {
+	switch sourceReplacer.Replace(value) {
 	case "cam", "ts", "telesync":
 		want = rank.SrcCam
 	case "dvd":
@@ -293,7 +370,7 @@ func sourceFilter(value string) (func(scoredRow) bool, error) {
 }
 
 func codecFilter(value string) (func(scoredRow) bool, error) {
-	switch strings.NewReplacer(".", "", "-", "").Replace(value) {
+	switch codecReplacer.Replace(value) {
 	case "x265", "h265", "hevc":
 		value = "x265"
 	case "x264", "h264", "avc":
@@ -310,12 +387,14 @@ func attributeFilter(value string) (func(scoredRow) bool, error) {
 	switch value {
 	case "trusted":
 		return func(row scoredRow) bool { return row.res.Trusted }, nil
-	case "hdr":
+	case "hdr", "hdr10", "hdr10+":
 		return func(row scoredRow) bool { return row.tags.HDR }, nil
 	case "dv", "dovi", "dolbyvision":
 		return func(row scoredRow) bool { return row.tags.DV }, nil
-	case "pack", "complete":
+	case "pack", "complete", "batch":
 		return func(row scoredRow) bool { return row.tags.IsPack() }, nil
+	case "proper", "repack":
+		return func(row scoredRow) bool { return row.tags.Proper }, nil
 	default:
 		return nil, fmt.Errorf("unknown attribute %q", value)
 	}

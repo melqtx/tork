@@ -9,79 +9,45 @@ import (
 
 type queryAssessment struct {
 	title, constraints int
+	excluded           bool
 	reasons            []string
 }
 
-// Match punctuation/spacing variants at whole-title or whole-word-sequence
-// boundaries. This affects search ranking only, never torrent deduplication.
-func titleKey(s string) string { return strings.ReplaceAll(s, " ", "") }
-func containsTitleWords(title, query string) bool {
-	words := strings.Fields(title)
-	want := titleKey(query)
-	for start := range words {
-		candidate := ""
-		for _, word := range words[start:] {
-			candidate += word
-			if candidate == want {
-				return true
-			}
-			if len(candidate) >= len(want) {
-				break
-			}
-		}
+func queryMatchToAssessment(pq rank.PreparedQuery, qm rank.QueryMatch) queryAssessment {
+	m := queryAssessment{
+		constraints: int(qm.ConstraintScore),
+		excluded:    qm.Excluded,
+		reasons:     qm.Reasons,
 	}
-	return false
+	if len(pq.Tokens) == 0 {
+		return m
+	}
+	switch {
+	case qm.Exact:
+		m.title = 100
+	case qm.Phrase:
+		// Keep phrase/prefix matches in the same relevance tier so swarm health
+		// and ScoreQuery's TitleScore*2.5 weighting decide between sibling variants.
+		m.title = 60
+	case qm.Matched:
+		score := int(qm.TitleScore)
+		if score < 1 {
+			score = 1
+		} else if score > 59 {
+			score = 59
+		}
+		m.title = score
+	}
+	return m
+}
+
+func assessPreparedQuery(pq rank.PreparedQuery, row scoredRow) queryAssessment {
+	qm := rank.AssessQuery(pq, row.res.Title, row.tags)
+	return queryMatchToAssessment(pq, qm)
 }
 
 func assessQuery(query string, row scoredRow) queryAssessment {
-	q, year := rank.SplitTitle(query)
-	title, gotYear := rank.SplitTitle(row.res.Title)
-	m := queryAssessment{}
-	switch {
-	case q == "":
-	case titleKey(q) == titleKey(title):
-		m.title = 100
-		m.reasons = append(m.reasons, "exact title match")
-	case containsTitleWords(title, q):
-		m.title = 60
-		m.reasons = append(m.reasons, "title contains query")
-	default:
-		words, hits := strings.Fields(q), 0
-		for _, word := range words {
-			if containsTitleWords(title, word) {
-				hits++
-			}
-		}
-		if len(words) > 0 {
-			m.title = 60 * hits / len(words)
-		}
-		if m.title > 0 {
-			m.reasons = append(m.reasons, "partial title match")
-		} else {
-			m.reasons = append(m.reasons, "title match uncertain")
-		}
-	}
-	check := func(label string, requested, known, matches bool) {
-		if !requested {
-			return
-		}
-		switch {
-		case matches:
-			m.constraints += 40
-			m.reasons = append(m.reasons, label+" matches")
-		case !known:
-			m.constraints -= 20
-			m.reasons = append(m.reasons, label+" unlisted")
-		default:
-			m.constraints -= 80
-			m.reasons = append(m.reasons, label+" differs")
-		}
-	}
-	check("year", year != "", gotYear != "", year != "" && year == gotYear)
-	t := rank.Parse(query)
-	check("season", t.Season > 0, row.tags.Season > 0, t.Season > 0 && (row.tags.Season == t.Season || row.tags.Season <= t.Season && row.tags.SeasonEnd >= t.Season))
-	check("episode", t.Episode > 0, row.tags.Episode > 0, t.Episode > 0 && row.tags.Episode == t.Episode)
-	return m
+	return assessPreparedQuery(rank.PrepareQuery(query), row)
 }
 
 // Related, constraint-compatible releases with reported availability precede
@@ -101,14 +67,19 @@ func availability(row scoredRow) int {
 
 func (r *resultsModel) relevanceBetter(a, b scoredRow) bool {
 	am, bm := r.assessment(a), r.assessment(b)
+	aBad := a.hardFake || am.excluded
+	bBad := b.hardFake || bm.excluded
+	if aBad != bBad {
+		return !aBad
+	}
 	if (am.title > 0) != (bm.title > 0) {
 		return am.title > 0
 	}
 	if am.constraints != bm.constraints {
 		return am.constraints > bm.constraints
 	}
-	if availability(a) != availability(b) {
-		return availability(a) > availability(b)
+	if av, bv := availability(a), availability(b); av != bv {
+		return av > bv
 	}
 	if am.title != bm.title {
 		return am.title > bm.title
@@ -136,11 +107,11 @@ func (r *resultsModel) assessment(row scoredRow) queryAssessment {
 	if row.matchTitle == row.res.Title && row.matchQuery == r.query && row.matchTitle != "" {
 		return row.match
 	}
-	return assessQuery(r.query, row)
+	return assessPreparedQuery(r.ensurePreparedQuery(), row)
 }
 
 func (r *resultsModel) rankingReason(row scoredRow) string {
-	parts := []string{}
+	parts := make([]string, 0, 6)
 	if r.sort == sortSeeders {
 		parts = append(parts, "sorted by reported seeders")
 	}
@@ -176,13 +147,33 @@ func (r *resultsModel) rankingReason(row scoredRow) string {
 func richerRelease(a, b scoredRow) bool {
 	completeness := func(row scoredRow) int {
 		n := 0
-		_, year := rank.SplitTitle(row.res.Title)
-		for _, present := range []bool{year != "", row.tags.Resolution != rank.ResUnknown,
-			row.tags.Source != rank.SrcUnknown, row.tags.Codec != "", row.tags.Season > 0,
-			row.tags.Episode > 0, row.tags.HDR, row.tags.DV} {
-			if present {
-				n++
-			}
+		year := row.year
+		if !row.computed {
+			_, year = rank.SplitTitle(row.res.Title)
+		}
+		if year != "" {
+			n++
+		}
+		if row.tags.Resolution != rank.ResUnknown {
+			n++
+		}
+		if row.tags.Source != rank.SrcUnknown {
+			n++
+		}
+		if row.tags.Codec != "" {
+			n++
+		}
+		if row.tags.Season > 0 {
+			n++
+		}
+		if row.tags.Episode > 0 {
+			n++
+		}
+		if row.tags.HDR {
+			n++
+		}
+		if row.tags.DV {
+			n++
 		}
 		return n
 	}
@@ -192,5 +183,8 @@ func richerRelease(a, b scoredRow) bool {
 	if len(a.res.Title) != len(b.res.Title) {
 		return len(a.res.Title) > len(b.res.Title)
 	}
-	return a.res.Provider+"\x00"+a.res.Title < b.res.Provider+"\x00"+b.res.Title
+	if a.res.Provider != b.res.Provider {
+		return a.res.Provider < b.res.Provider
+	}
+	return a.res.Title < b.res.Title
 }

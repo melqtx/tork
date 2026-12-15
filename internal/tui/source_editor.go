@@ -256,6 +256,7 @@ func (a *App) onSourceConfigSaved(msg sourceConfigSavedMsg) tea.Cmd {
 		a.closeSourceEditor()
 	}
 	a.nextAgg = a.agg.WithProviders(sources.Enabled(a.cfg))
+	a.invalidateSourceCache()
 	for i, s := range sources.List(a.cfg) {
 		if s.ID == msg.id {
 			a.sources.win.cursor = i

@@ -16,10 +16,17 @@ import (
 // group clusters results that are the same content at the same quality across
 // providers - the "source graph" of where a title can be pulled from.
 type group struct {
-	key       string
-	label     string
-	rowIdx    []int // indices into r.rows; clean sources first (best first), noisy last
-	collapsed bool
+	key           string
+	label         string
+	rowIdx        []int // indices into r.rows; clean sources first (best first), noisy last
+	collapsed     bool
+	medianSize    int64
+	sizeSpread    float64
+	providerNames []string
+	allNoisy      bool
+	totalSeeders  int
+	warnings      string
+	computed      bool
 }
 
 // navItem is one selectable line in the grouped view: a multi-source header
@@ -32,59 +39,103 @@ type navItem struct {
 // rebuildGroups clusters the currently-visible rows, preserving collapse
 // state across rebuilds by group key.
 func (r *resultsModel) rebuildGroups() {
-	prevCollapsed := make(map[string]bool, len(r.groups))
-	for _, g := range r.groups {
-		prevCollapsed[g.key] = g.collapsed
-	}
-	visible := make(map[int]bool, len(r.visible))
-	for _, idx := range r.visible {
-		visible[idx] = true
+	var prevCollapsed map[string]bool
+	if len(r.groups) > 0 {
+		prevCollapsed = make(map[string]bool, len(r.groups))
+		for i := range r.groups {
+			prevCollapsed[r.groups[i].key] = r.groups[i].collapsed
+		}
 	}
 
-	byKey := make(map[string]int)
+	byKey := make(map[string]int, len(r.visible))
 	r.groups = r.groups[:0]
-	for idx := range r.rows { // r.rows is globally sorted, so best-first falls out
-		if !visible[idx] {
-			continue
-		}
+	for _, idx := range r.visible { // r.visible is in globally-sorted best-first order
 		row := r.rows[idx]
-		key := browseCategory(row) + "|" + rank.GroupKey(row.res.Title, row.tags)
+		key := row.groupKey
+		if !row.computed {
+			key = browseCategory(row) + "|" + rank.GroupKey(row.res.Title, row.tags)
+		}
 		gi, ok := byKey[key]
 		if !ok {
 			gi = len(r.groups)
 			byKey[key] = gi
 			collapsed := true // groups arrive collapsed; a user's expand sticks
-			if v, ok := prevCollapsed[key]; ok {
-				collapsed = v
+			if prevCollapsed != nil {
+				if v, existed := prevCollapsed[key]; existed {
+					collapsed = v
+				}
+			}
+			label := row.groupLabel
+			if !row.computed {
+				label = rank.GroupLabel(row.res.Title, row.tags)
 			}
 			r.groups = append(r.groups, group{
 				key:       key,
-				label:     rank.GroupLabel(row.res.Title, row.tags),
+				label:     label,
 				collapsed: collapsed,
 			})
 		}
 		r.groups[gi].rowIdx = append(r.groups[gi].rowIdx, idx)
 	}
+	for gi := range r.groups {
+		g := &r.groups[gi]
+		g.medianSize, g.sizeSpread = groupSizeSpread(r.rows, g.rowIdx)
+		g.providerNames = computeGroupProviderNames(r, g)
+		allNoisy := len(g.rowIdx) > 0
+		totalSeeders, noisyCount, unresolved := 0, 0, 0
+		for _, idx := range g.rowIdx {
+			row := r.rows[idx]
+			totalSeeders += row.res.Seeders
+			if row.noisy {
+				noisyCount++
+			} else {
+				allNoisy = false
+			}
+			if row.res.Magnet == "" {
+				unresolved++
+			}
+		}
+		g.allNoisy = allNoisy
+		g.totalSeeders = totalSeeders
+		g.warnings = formatGroupWarnings(noisyCount, unresolved)
+		g.computed = true
+	}
+	r.navCacheValid = false
 	// Preserve the selected ranking policy inside and between groups.
 	r.restoreGraphSelection()
 }
 
 func (r *resultsModel) navItems() []navItem {
-	var items []navItem
+	if r.navCacheValid && len(r.navCacheCollapsed) == len(r.groups) {
+		match := true
+		for i := range r.groups {
+			if r.navCacheCollapsed[i] != r.groups[i].collapsed {
+				match = false
+				break
+			}
+		}
+		if match {
+			return r.navCache
+		}
+	}
+	r.navCache = r.navCache[:0]
+	r.navCacheCollapsed = r.navCacheCollapsed[:0]
 	for gi := range r.groups {
 		g := &r.groups[gi]
+		r.navCacheCollapsed = append(r.navCacheCollapsed, g.collapsed)
 		if len(g.rowIdx) == 1 { // single source renders as a plain leaf
-			items = append(items, navItem{group: gi, leaf: 0})
+			r.navCache = append(r.navCache, navItem{group: gi, leaf: 0})
 			continue
 		}
-		items = append(items, navItem{group: gi, leaf: -1}) // header
+		r.navCache = append(r.navCache, navItem{group: gi, leaf: -1}) // header
 		if !g.collapsed {
 			for li := range g.rowIdx {
-				items = append(items, navItem{group: gi, leaf: li})
+				r.navCache = append(r.navCache, navItem{group: gi, leaf: li})
 			}
 		}
 	}
-	return items
+	r.navCacheValid = true
+	return r.navCache
 }
 
 func (a *App) updateGraphKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -107,16 +158,19 @@ func (a *App) updateGraphKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "left", "h":
 		if it, ok := currentItem(items, r.gwin.cursor); ok && len(r.groups[it.group].rowIdx) > 1 {
 			r.groups[it.group].collapsed = true
+			r.navCacheValid = false
 			r.snapToGroupHeader(it.group) // land on the group we just folded, not a stranger
 		}
 	case "right", "l":
 		if it, ok := currentItem(items, r.gwin.cursor); ok {
 			r.groups[it.group].collapsed = false
+			r.navCacheValid = false
 		}
 	case " ":
 		if it, ok := currentItem(items, r.gwin.cursor); ok && len(r.groups[it.group].rowIdx) > 1 {
 			gi := it.group
 			r.groups[gi].collapsed = !r.groups[gi].collapsed
+			r.navCacheValid = false
 			if r.groups[gi].collapsed {
 				r.snapToGroupHeader(gi)
 			}
@@ -153,7 +207,7 @@ func (a *App) updateGraphKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, a.yankResult(res)
 	}
 	r.syncGraphSelection()
-	return a, nil
+	return a, a.maybeScheduleHoverPrefetch()
 }
 
 func (r *resultsModel) navIdentity(it navItem) string {
@@ -287,16 +341,17 @@ func (r *resultsModel) graphResultForItem(it navItem) (provider.Result, bool) {
 func (a *App) viewGraph(width, h int) string {
 	r := &a.results
 	items := r.navItems()
+	lay := newGraphLayout(width)
 	return renderWindow(&r.gwin, len(items), h, width, func(i int, selected bool) string {
 		it := items[i]
 		g := &r.groups[it.group]
 		switch {
 		case len(g.rowIdx) == 1:
-			return r.graphFlatLeaf(g.rowIdx[0], width, selected)
+			return r.graphFlatLeafWith(g.rowIdx[0], lay, width, selected)
 		case it.leaf == -1:
-			return r.graphHeader(g, width, selected)
+			return r.graphHeaderWith(g, lay, width, selected)
 		default:
-			return r.graphLeaf(g, it.leaf, width, selected)
+			return r.graphLeafWith(g, it.leaf, lay, width, selected)
 		}
 	})
 }
@@ -327,7 +382,10 @@ func titleCell(title string, w int, badges string) string {
 // the same fixed columns every row shares - source count, provider, seeders,
 // the swarm meter, and size, all summarizing the group's champion.
 func (r *resultsModel) graphHeader(g *group, width int, selected bool) string {
-	lay := newGraphLayout(width)
+	return r.graphHeaderWith(g, newGraphLayout(width), width, selected)
+}
+
+func (r *resultsModel) graphHeaderWith(g *group, lay graphLayout, width int, selected bool) string {
 	allNoisy := groupAllNoisy(r, g)
 	plain := selected || allNoisy // render flat; the selection/dim wrapper carries emphasis
 	best, ok := r.bestGroupRow(g)
@@ -366,7 +424,7 @@ func (r *resultsModel) graphHeader(g *group, width int, selected bool) string {
 		seederMeter(best.res.Seeders, r.meterMax, lay.meterW, plain),
 		size,
 	)
-	line := fmt.Sprintf("%s %s %s", arrowS, padRight(label, lay.titleW), cols)
+	line := arrowS + " " + padRight(label, lay.titleW) + " " + cols
 	line = truncate(line, width-1) // renderWindow prepends the 1-col gutter
 	if !selected && allNoisy {
 		return styleFaint.Render(line)
@@ -382,7 +440,10 @@ func (r *resultsModel) graphHeader(g *group, width int, selected bool) string {
 // badge; that stays reserved for the single overall pick on its header/flat
 // row.
 func (r *resultsModel) graphLeaf(g *group, leaf, width int, selected bool) string {
-	lay := newGraphLayout(width)
+	return r.graphLeafWith(g, leaf, newGraphLayout(width), width, selected)
+}
+
+func (r *resultsModel) graphLeafWith(g *group, leaf int, lay graphLayout, width int, selected bool) string {
 	row := r.rows[g.rowIdx[leaf]]
 	plain := selected || row.noisy
 
@@ -408,7 +469,7 @@ func (r *resultsModel) graphLeaf(g *group, leaf, width int, selected bool) strin
 		seederMeter(row.res.Seeders, r.meterMax, lay.meterW, plain),
 		truncate(row.res.Size, lay.sizeW),
 	)
-	line := fmt.Sprintf("%s %s %s", guideS, padRight(truncate(inner, lay.titleW), lay.titleW), cols)
+	line := guideS + " " + fitPadRight(inner, lay.titleW) + " " + cols
 	line = truncate(line, width-1) // renderWindow prepends the 1-col gutter
 	if !selected && row.noisy {
 		return styleFaint.Render(line)
@@ -420,25 +481,41 @@ func (r *resultsModel) graphLeaf(g *group, leaf, width int, selected bool) strin
 // codec, HDR/DV, and the scene group. It intentionally skips resolution and
 // season - the group label already fixes those.
 func leafFingerprint(row scoredRow) string {
-	var parts []string
-	if s := row.tags.Source.String(); s != "" {
-		parts = append(parts, s)
+	if row.computed {
+		return row.fingerprint
 	}
-	if c := row.tags.Codec; c != "" {
-		parts = append(parts, c)
+	return computeLeafFingerprint(row.res.Title, row.tags, "")
+}
+
+func computeLeafFingerprint(title string, tags rank.Tags, releaseGroup string) string {
+	var b strings.Builder
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(s)
 	}
+	add(tags.Source.String())
+	add(tags.Codec)
 	switch {
-	case row.tags.DV && row.tags.HDR:
-		parts = append(parts, "DV·HDR")
-	case row.tags.DV:
-		parts = append(parts, "DV")
-	case row.tags.HDR:
-		parts = append(parts, "HDR")
+	case tags.DV && tags.HDR:
+		add("DV·HDR")
+	case tags.DV:
+		add("DV")
+	case tags.HDR:
+		add("HDR")
 	}
-	if g := rank.ReleaseGroup(row.res.Title); g != "" {
-		parts = append(parts, "-"+g)
+	g := releaseGroup
+	if g == "" {
+		g = rank.ReleaseGroup(title)
 	}
-	return strings.Join(parts, " ")
+	if g != "" {
+		add("-" + g)
+	}
+	return b.String()
 }
 
 // graphFlatLeaf renders a single-source group as a dense one-liner: the title
@@ -446,7 +523,10 @@ func leafFingerprint(row scoredRow) string {
 // the same fixed columns as the headers. A blank arrow slot keeps its title
 // aligned with group labels.
 func (r *resultsModel) graphFlatLeaf(idx, width int, selected bool) string {
-	lay := newGraphLayout(width)
+	return r.graphFlatLeafWith(idx, newGraphLayout(width), width, selected)
+}
+
+func (r *resultsModel) graphFlatLeafWith(idx int, lay graphLayout, width int, selected bool) string {
 	row := r.rows[idx]
 	plain := selected || row.noisy
 
@@ -466,7 +546,7 @@ func (r *resultsModel) graphFlatLeaf(idx, width int, selected bool) string {
 		seederMeter(row.res.Seeders, r.meterMax, lay.meterW, plain),
 		truncate(row.res.Size, lay.sizeW),
 	)
-	line := fmt.Sprintf("  %s %s", padRight(title, lay.titleW), cols)
+	line := "  " + padRight(title, lay.titleW) + " " + cols
 	line = truncate(line, width-1) // renderWindow prepends the 1-col gutter
 	if !selected && row.noisy {
 		return styleFaint.Render(line)
@@ -500,11 +580,21 @@ func magnetCell(res provider.Result) string {
 	if res.Magnet == "" {
 		return styleFaint.Render("needs resolve")
 	}
-	n := len(res.Trackers())
+	n := res.TrackerCountFast()
 	if n == 0 {
 		return styleOK.Render("magnet ready")
 	}
 	return styleOK.Render("magnet ready") + styleFaint.Render(" · "+plural(n, "tracker"))
+}
+
+func magnetCellCount(res provider.Result, trackerCount int) string {
+	if res.Magnet == "" {
+		return styleFaint.Render("needs resolve")
+	}
+	if trackerCount == 0 {
+		return styleOK.Render("magnet ready")
+	}
+	return styleOK.Render("magnet ready") + styleFaint.Render(" · "+plural(trackerCount, "tracker"))
 }
 
 // seedPill renders S<n> colored by swarm health (faint when dead); plain drops
@@ -563,13 +653,32 @@ func (r *resultsModel) bestGroupRow(g *group) (scoredRow, bool) {
 // count keeps telling the truth about how many sources back this content once
 // duplicate listings stop taking a row each.
 func groupProviderNames(r *resultsModel, g *group) []string {
-	seen := map[string]bool{}
+	if g.computed {
+		return g.providerNames
+	}
+	return computeGroupProviderNames(r, g)
+}
+
+func computeGroupProviderNames(r *resultsModel, g *group) []string {
+	if len(g.rowIdx) == 1 {
+		row := r.rows[g.rowIdx[0]]
+		if len(row.res.AlsoOn) == 0 {
+			if row.res.Provider == "" {
+				return nil
+			}
+			return []string{row.res.Provider}
+		}
+	}
+	seen := make(map[string]struct{}, len(g.rowIdx))
 	var names []string
 	add := func(p string) {
-		if p == "" || seen[p] {
+		if p == "" {
 			return
 		}
-		seen[p] = true
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
 		names = append(names, p)
 	}
 	for _, idx := range g.rowIdx {
@@ -605,6 +714,9 @@ func groupProviders(r *resultsModel, g *group, plain bool) string {
 // groupAllNoisy reports whether every source in a group is noisy, so the whole
 // header can be dimmed.
 func groupAllNoisy(r *resultsModel, g *group) bool {
+	if g.computed {
+		return g.allNoisy
+	}
 	for _, idx := range g.rowIdx {
 		if !r.rows[idx].noisy {
 			return false
@@ -623,7 +735,10 @@ func (a *App) graphDetail(width int) string {
 		return strings.Join(lines, "\n")
 	}
 	g := &r.groups[it.group]
-	median, spread := groupSizeSpread(r.rows, g.rowIdx)
+	median, spread := g.medianSize, g.sizeSpread
+	if !g.computed {
+		median, spread = groupSizeSpread(r.rows, g.rowIdx)
+	}
 	if it.leaf == -1 {
 		best, _ := r.bestGroupRow(g)
 		lines = append(lines,
@@ -636,13 +751,21 @@ func (a *App) graphDetail(width int) string {
 		return strings.Join(lines, "\n")
 	}
 	row := r.rows[g.rowIdx[it.leaf]]
-	magnet := magnetCell(row.res)
+	tc := row.trackerCount
+	if !row.computed {
+		tc = row.res.TrackerCountFast()
+	}
+	magnet := magnetCellCount(row.res, tc)
 	trusted := styleFaint.Render("untrusted")
 	if row.res.Trusted {
 		trusted = styleOK.Render("trusted")
 	}
 	noise := "noise: none"
-	if reasons := rank.NoiseReasons(r.query, row.res.Title, row.tags, row.res.Seeders, row.res.KnownSeeders()); len(reasons) > 0 {
+	reasons := row.noiseReasons
+	if !row.computed {
+		reasons = rank.NoiseReasons(r.query, row.res.Title, row.tags, row.res.Seeders, row.res.KnownSeeders())
+	}
+	if len(reasons) > 0 {
 		noise = "noise: " + strings.Join(reasons, ", ")
 	}
 	pos := fmt.Sprintf("#%d of %d", it.leaf+1, len(g.rowIdx))
@@ -660,6 +783,9 @@ func (a *App) graphDetail(width int) string {
 }
 
 func groupTotalSeeders(r *resultsModel, g *group) int {
+	if g.computed {
+		return g.totalSeeders
+	}
 	total := 0
 	for _, idx := range g.rowIdx {
 		total += r.rows[idx].res.Seeders
@@ -672,6 +798,9 @@ func groupProviderCount(r *resultsModel, g *group) int {
 }
 
 func groupWarnings(r *resultsModel, g *group) string {
+	if g.computed {
+		return g.warnings
+	}
 	noisy, unresolved := 0, 0
 	for _, idx := range g.rowIdx {
 		row := r.rows[idx]
@@ -682,6 +811,10 @@ func groupWarnings(r *resultsModel, g *group) string {
 			unresolved++
 		}
 	}
+	return formatGroupWarnings(noisy, unresolved)
+}
+
+func formatGroupWarnings(noisy, unresolved int) string {
 	if noisy == 0 && unresolved == 0 {
 		return styleOK.Render("warnings none")
 	}
@@ -721,8 +854,8 @@ func seederMeter(seeders, maxSeeders, cells int, plain bool) string {
 		filled = int(math.Round(float64(cells) * math.Log2(float64(1+seeders)) / math.Log2(float64(1+maxSeeders))))
 		filled = max(1, min(cells, filled))
 	}
-	bars := strings.Repeat("▮", filled)
-	empty := strings.Repeat("▯", cells-filled)
+	bars := repeatMeterFill(filled)
+	empty := repeatMeterEmpty(cells - filled)
 	if plain {
 		return bars + empty
 	}
@@ -744,7 +877,15 @@ func seederBarStyle(seeders int) lipgloss.Style {
 }
 
 func groupSizeSpread(rows []scoredRow, idxs []int) (median int64, maxDevPct float64) {
-	var sizes []int64
+	if len(idxs) == 1 {
+		idx := idxs[0]
+		if idx >= 0 && idx < len(rows) && rows[idx].res.SizeBytes > 0 {
+			return rows[idx].res.SizeBytes, 0
+		}
+		return 0, 0
+	}
+	var buf [16]int64
+	sizes := buf[:0]
 	for _, idx := range idxs {
 		if idx >= 0 && idx < len(rows) && rows[idx].res.SizeBytes > 0 {
 			sizes = append(sizes, rows[idx].res.SizeBytes)
@@ -752,6 +893,9 @@ func groupSizeSpread(rows []scoredRow, idxs []int) (median int64, maxDevPct floa
 	}
 	if len(sizes) == 0 {
 		return 0, 0
+	}
+	if len(sizes) == 1 {
+		return sizes[0], 0
 	}
 	sort.Slice(sizes, func(i, j int) bool { return sizes[i] < sizes[j] })
 	if len(sizes)%2 == 0 {
@@ -783,5 +927,5 @@ func formatSizeSpread(median int64, spread float64) string {
 }
 
 func lipglossWidth(s string) int {
-	return lipgloss.Width(s)
+	return fastWidth(s)
 }

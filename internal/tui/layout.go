@@ -2,8 +2,6 @@ package tui
 
 import (
 	"strings"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
 // maxContentWidth caps the centered column so wide terminals get real margins
@@ -61,58 +59,120 @@ func (a *App) center(block string) string {
 	if pad <= 0 {
 		return block
 	}
-	prefix := strings.Repeat(" ", pad)
-	lines := strings.Split(block, "\n")
-	for i := range lines {
-		lines[i] = prefix + lines[i]
+	prefix := repeatSpace(pad)
+	lineCount := strings.Count(block, "\n") + 1
+	var b strings.Builder
+	b.Grow(len(block) + lineCount*pad)
+	start := 0
+	for {
+		idx := strings.IndexByte(block[start:], '\n')
+		b.WriteString(prefix)
+		if idx < 0 {
+			b.WriteString(block[start:])
+			break
+		}
+		b.WriteString(block[start : start+idx+1])
+		start += idx + 1
 	}
-	return strings.Join(lines, "\n")
+	return b.String()
 }
 
 func rule(w int) string {
 	if w < 1 {
 		return ""
 	}
-	return styleRule.Render(strings.Repeat("─", w))
+	return styleRule.Render(repeatRule(w))
 }
 
 // padRight pads s (which may contain ANSI) with spaces to visible width w.
 func padRight(s string, w int) string {
-	if gap := w - lipgloss.Width(s); gap > 0 {
-		return s + strings.Repeat(" ", gap)
+	if gap := w - fastWidth(s); gap > 0 {
+		return s + repeatSpace(gap)
 	}
 	return s
 }
 
 // padLeft right-aligns s (which may contain ANSI) within visible width w.
 func padLeft(s string, w int) string {
-	if gap := w - lipgloss.Width(s); gap > 0 {
-		return strings.Repeat(" ", gap) + s
+	if gap := w - fastWidth(s); gap > 0 {
+		return repeatSpace(gap) + s
 	}
 	return s
 }
 
 // padLines forces s to exactly n lines (truncating or padding with blanks).
 func padLines(s string, n int) string {
-	lines := strings.Split(s, "\n")
-	if len(lines) > n {
-		lines = lines[:n]
+	if n <= 0 {
+		return ""
 	}
-	for len(lines) < n {
-		lines = append(lines, "")
+	newlines := strings.Count(s, "\n")
+	lines := newlines + 1
+	if lines == n {
+		return s
 	}
-	return strings.Join(lines, "\n")
+	if lines < n {
+		var b strings.Builder
+		b.Grow(len(s) + (n - lines))
+		b.WriteString(s)
+		for i := lines; i < n; i++ {
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+	// Truncate to first n lines without splitting into a slice.
+	pos := 0
+	for seen := 0; seen < n; seen++ {
+		idx := strings.IndexByte(s[pos:], '\n')
+		if idx < 0 {
+			return s
+		}
+		if seen == n-1 {
+			return s[:pos+idx]
+		}
+		pos += idx + 1
+	}
+	return s
 }
 
 // fitBlockWidth truncates every rendered line to the available display cells.
 // It is the final guard for long provider errors, user queries, paths and custom
 // feed names that individual screens cannot reasonably predict.
 func fitBlockWidth(s string, w int) string {
-	lines := strings.Split(s, "\n")
-	for i := range lines {
-		lines[i] = truncate(lines[i], w)
+	// Fast check: if every line already fits, avoid allocating a rebuilt string.
+	allFit := true
+	for start := 0; ; {
+		idx := strings.IndexByte(s[start:], '\n')
+		var line string
+		if idx < 0 {
+			line = s[start:]
+		} else {
+			line = s[start : start+idx]
+		}
+		if fastWidth(line) > w {
+			allFit = false
+			break
+		}
+		if idx < 0 {
+			break
+		}
+		start += idx + 1
 	}
-	return strings.Join(lines, "\n")
+	if allFit {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for start := 0; ; {
+		idx := strings.IndexByte(s[start:], '\n')
+		if idx < 0 {
+			b.WriteString(truncate(s[start:], w))
+			break
+		}
+		b.WriteString(truncate(s[start:start+idx], w))
+		b.WriteByte('\n')
+		start += idx + 1
+	}
+	return b.String()
 }
 
 // headerBar shows search context and live transfers without a shortcut toolbar.
@@ -121,13 +181,15 @@ func (a *App) headerBar(context string) string {
 	left := styleDim.Render(context)
 	right := a.activityChip()
 	if right == "" || w < 10 {
-		return padRight(truncate(left, w), w) + "\n" + rule(w)
+		return fitPadRight(left, w) + "\n" + rule(w)
 	}
 	// Bound activity on cramped screens, keeping the current context visible.
 	right = truncate(right, max(1, w-7))
-	left = truncate(left, max(1, w-lipgloss.Width(right)-2))
-	gap := max(2, w-lipgloss.Width(left)-lipgloss.Width(right))
-	return left + strings.Repeat(" ", gap) + right + "\n" + rule(w)
+	rw := fastWidth(right)
+	left = truncate(left, max(1, w-rw-2))
+	lw := fastWidth(left)
+	gap := max(2, w-lw-rw)
+	return left + repeatSpace(gap) + right + "\n" + rule(w)
 }
 
 // footerLine renders one status row: help text (an error, when present, takes
@@ -144,12 +206,14 @@ func (a *App) footerLine(width int, help, right string) string {
 		right = ""
 	}
 	if right == "" {
-		return padRight(truncate(line, width), width)
+		return fitPadRight(line, width)
 	}
 	right = truncate(right, max(1, width/2))
-	line = truncate(line, max(0, width-lipgloss.Width(right)-1))
-	gap := max(1, width-lipgloss.Width(line)-lipgloss.Width(right))
-	return truncate(line+strings.Repeat(" ", gap)+right, width)
+	rw := fastWidth(right)
+	line = truncate(line, max(0, width-rw-1))
+	lw := fastWidth(line)
+	gap := max(1, width-lw-rw)
+	return truncate(line+repeatSpace(gap)+right, width)
 }
 
 // footerBar is a rule plus a help/status line (errors take over when present).
@@ -255,16 +319,20 @@ func newGraphLayout(width int) graphLayout {
 // render as blank cells so headers and flat rows still line up with the
 // expanded leaves that fill every column.
 func (l graphLayout) cols(src, prov, seed, meter, size string) string {
-	cells := []string{
-		padRight(src, l.srcW),
-		padRight(prov, l.provW),
-		padRight(seed, l.seedW),
-	}
+	var b strings.Builder
+	b.Grow(l.srcW + l.provW + l.seedW + l.meterW + l.sizeW + 32)
+	b.WriteString(padRight(src, l.srcW))
+	b.WriteByte(' ')
+	b.WriteString(padRight(prov, l.provW))
+	b.WriteByte(' ')
+	b.WriteString(padRight(seed, l.seedW))
 	if l.meterW > 0 {
-		cells = append(cells, padRight(meter, l.meterW))
+		b.WriteByte(' ')
+		b.WriteString(padRight(meter, l.meterW))
 	}
-	cells = append(cells, padLeft(size, l.sizeW))
-	return strings.Join(cells, " ")
+	b.WriteByte(' ')
+	b.WriteString(padLeft(size, l.sizeW))
+	return b.String()
 }
 
 // isosLayout: gutter tag name · edition · blurb.
