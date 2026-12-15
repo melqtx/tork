@@ -9,15 +9,15 @@ func TestParse(t *testing.T) {
 	}{
 		{
 			"[SubsPlease] Sousou no Frieren - 28 (1080p) [ABCD1234].mkv",
-			Tags{Resolution: Res1080},
+			Tags{Resolution: Res1080, Group: "SubsPlease"},
 		},
 		{
 			"Severance.S02E05.1080p.WEB.H264-SuccessfulCrab",
-			Tags{Resolution: Res1080, Source: SrcWebDL, Codec: "x264", Season: 2, Episode: 5},
+			Tags{Resolution: Res1080, Source: SrcWebDL, Codec: "x264", Season: 2, Episode: 5, Group: "SuccessfulCrab"},
 		},
 		{
 			"Inception 2010 MULTi 2160p UHD BluRay REMUX HDR HEVC-GROUP",
-			Tags{Resolution: Res2160, Source: SrcRemux, Codec: "x265", HDR: true},
+			Tags{Resolution: Res2160, Source: SrcRemux, Codec: "x265", HDR: true, Group: "GROUP"},
 		},
 		{
 			"Breaking Bad S01-S05 Complete 1080p BluRay x265",
@@ -67,6 +67,56 @@ func TestContentWordsAreNotSourceTags(t *testing.T) {
 	for _, title := range []string{"Spiderman Web of Shadows-RELOADED", "Cam 2018", "Dark Web", "The Web-Slinger"} {
 		if got := Parse(title).Source; got != SrcUnknown {
 			t.Errorf("%q parsed as %v", title, got)
+		}
+	}
+}
+
+func TestParseExtendedTags(t *testing.T) {
+	cases := []struct {
+		title string
+		want  Tags
+	}{
+		{
+			"[Erai-raws] Jujutsu Kaisen - 1x02 [1080p][Multiple Subtitle].mkv",
+			Tags{Resolution: Res1080, Season: 1, Episode: 2, Group: "Erai-raws"},
+		},
+		{
+			"Show.01x02.720p.HDTV.x264-GRP",
+			Tags{Resolution: Res720, Source: SrcHDTV, Codec: "x264", Season: 1, Episode: 2, Group: "GRP"},
+		},
+		{
+			"Shōgun.2024.S01E01-E04.1080p.WEB-DL.DDP5.1.Atmos.H.265-NTb",
+			Tags{Resolution: Res1080, Source: SrcWebDL, Codec: "x265", Season: 1, Episode: 1, EpisodeEnd: 4, Audio: "Atmos", Group: "NTb"},
+		},
+		{
+			"Show.S01E01E02.1080i.HDTV.PROPER.x264-LOL",
+			Tags{Resolution: Res1080, Source: SrcHDTV, Codec: "x264", Season: 1, Episode: 1, EpisodeEnd: 2, Proper: true, Group: "LOL"},
+		},
+		{
+			"Dune.Part.Two.2024.2160p.IMAX.BluRay.TrueHD.DV.HDR10Plus.10bit.x265.REPACK-FraMeSToR",
+			Tags{Resolution: Res2160, Source: SrcBluRay, Codec: "x265", HDR: true, DV: true, Audio: "TrueHD", Proper: true, Edition: "IMAX", BitDepth: 10, Group: "FraMeSToR"},
+		},
+		{
+			"Oppenheimer.2023.1080p.BluRay.DTS-HD.MA.5.1.x264-CtrlHD",
+			Tags{Resolution: Res1080, Source: SrcBluRay, Codec: "x264", Audio: "DTS-HD", Group: "CtrlHD"},
+		},
+		{
+			"Blade.Runner.1982.Directors.Cut.Remastered.1080p.BluRay.FLAC.x265-Tigole",
+			Tags{Resolution: Res1080, Source: SrcBluRay, Codec: "x265", Audio: "FLAC", Edition: "Directors Cut", Group: "Tigole"},
+		},
+		{
+			"LOTR.2001.Extended.1080p.WEB-DL.DDP5.1.H264-FLUX",
+			Tags{Resolution: Res1080, Source: SrcWebDL, Codec: "x264", Audio: "DDP5.1", Edition: "Extended", Group: "FLUX"},
+		},
+		{
+			"Schindler's.List.1993.Remastered.1080p.BluRay.10-bit.AV1-GRP",
+			Tags{Resolution: Res1080, Source: SrcBluRay, Codec: "av1", Edition: "Remastered", BitDepth: 10, Group: "GRP"},
+		},
+	}
+	for _, c := range cases {
+		got := Parse(c.title)
+		if got != c.want {
+			t.Errorf("Parse(%q)\n got  %+v\n want %+v", c.title, got, c.want)
 		}
 	}
 }

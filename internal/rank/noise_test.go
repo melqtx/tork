@@ -3,6 +3,8 @@ package rank
 import (
 	"reflect"
 	"testing"
+
+	"github.com/melqtx/tork/internal/provider"
 )
 
 func TestNoisy(t *testing.T) {
@@ -59,6 +61,88 @@ func TestNoiseReasons(t *testing.T) {
 			}
 			if got := Noisy(tc.query, tc.title, tags, tc.seeders); got != (len(tc.want) > 0) {
 				t.Fatalf("Noisy(%q, %q, %d) = %v, want %v", tc.query, tc.title, tc.seeders, got, len(tc.want) > 0)
+			}
+		})
+	}
+}
+
+func TestSuspiciousReasons(t *testing.T) {
+	cases := []struct {
+		name     string
+		res      provider.Result
+		want     []string
+		hardFake bool
+	}{
+		{
+			name: "clean movie",
+			res:  provider.Result{Title: "Dune.2021.1080p.BluRay.x265-GRP", SizeBytes: 4 << 30, Category: "Movies"},
+			want: nil,
+		},
+		{
+			name:     "exe media trap",
+			res:      provider.Result{Title: "Dune.2024.1080p.WEB-DL.mp4.exe", SizeBytes: 15 << 20, Category: "Movies"},
+			want:     []string{"malware trap", "suspiciously small for resolution"},
+			hardFake: true,
+		},
+		{
+			name:     "lnk trap",
+			res:      provider.Result{Title: "Oppenheimer 2023 1080p.lnk", Category: "Movies"},
+			want:     []string{"malware trap"},
+			hardFake: true,
+		},
+		{
+			name:     "scr trap",
+			res:      provider.Result{Title: "Movie.2024.scr", Category: "Movies"},
+			want:     []string{"malware trap"},
+			hardFake: true,
+		},
+		{
+			name:     "password trap",
+			res:      provider.Result{Title: "Dune 2024 1080p Password Protected RAR", Category: "Movies"},
+			want:     []string{"password trap"},
+			hardFake: true,
+		},
+		{
+			name:     "tiny 1080p movie",
+			res:      provider.Result{Title: "Inception 2010 1080p BluRay x265", SizeBytes: 85 << 20, Category: "Movies"},
+			want:     []string{"suspiciously small for resolution"},
+			hardFake: true,
+		},
+		{
+			name:     "tiny 2160p movie",
+			res:      provider.Result{Title: "Inception 2010 2160p WEB-DL", SizeBytes: 150 << 20, Category: "Movies"},
+			want:     []string{"suspiciously small for resolution"},
+			hardFake: true,
+		},
+		{
+			name: "normal 1080p TV episode 180MB is ok",
+			res:  provider.Result{Title: "The Office S03E01 1080p WEB-DL", SizeBytes: 180 << 20, Category: "TV"},
+			want: nil,
+		},
+		{
+			name: "3D HSBS",
+			res:  provider.Result{Title: "Avatar 2009 1080p 3D HSBS BluRay", SizeBytes: 8 << 30},
+			want: []string{"3d"},
+		},
+		{
+			name: "hardcoded subs",
+			res:  provider.Result{Title: "Movie 2024 1080p KORSUB HC WEBRip", SizeBytes: 2 << 30},
+			want: []string{"hardcoded subs"},
+		},
+		{
+			name: "screener",
+			res:  provider.Result{Title: "Movie 2024 DVDSCR x264", SizeBytes: 1 << 30},
+			want: []string{"screener"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SuspiciousReasons(tc.res, Parse(tc.res.Title))
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("SuspiciousReasons(%q) = %#v, want %#v", tc.res.Title, got, tc.want)
+			}
+			if IsHardFake(got) != tc.hardFake {
+				t.Fatalf("IsHardFake(%#v) = %v, want %v", got, IsHardFake(got), tc.hardFake)
 			}
 		})
 	}

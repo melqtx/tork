@@ -6,6 +6,11 @@ import (
 	"github.com/melqtx/tork/internal/provider"
 )
 
+// unknownSeedersPenalty is a mild uncertainty penalty applied when a provider
+// does not report seeder counts, so unknown availability stays well above dead
+// 0-seeder swarms while never outranking a verified live torrent (e.g. 2 seeds).
+const unknownSeedersPenalty = 12.0
+
 // Weights tune the scoring formula. Persisted in config.yaml under `ranking:`.
 type Weights struct {
 	Seeders     float64 `yaml:"seeders"`
@@ -37,8 +42,13 @@ func Score(r provider.Result, t Tags, w Weights) float64 {
 	}
 	score += w.Quality * qualityBoost(t)
 	score += w.Trusted * trustBoost(r)
+	if len(r.AlsoOn) > 0 {
+		score += 5 * math.Log2(1+float64(len(r.AlsoOn)))
+	}
 	if r.KnownSeeders() {
 		score -= deadPenalty(r.Seeders, w)
+	} else {
+		score -= unknownSeedersPenalty
 	}
 	return score
 }
@@ -74,6 +84,21 @@ func qualityBoost(t Tags) float64 {
 		b += 4
 	case "x264":
 		b += 2
+	}
+	if t.HDR {
+		b += 3
+	}
+	if t.DV {
+		b += 4
+	}
+	if t.Proper {
+		b += 5
+	}
+	switch t.Audio {
+	case "Atmos", "TrueHD", "DTS-HD", "DTS-X", "FLAC", "DDP5.1", "DDP", "DTS":
+		b += 3
+	case "AC3", "Opus":
+		b += 1
 	}
 	return b
 }
