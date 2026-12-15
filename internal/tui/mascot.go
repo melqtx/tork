@@ -1,9 +1,6 @@
 package tui
 
-import (
-	"strings"
-	"time"
-)
+import "strings"
 
 // tork's mascot is a cat that fetches torrents for you. Its mood follows what
 // the app is doing - asleep when idle, curious while hunting, content while
@@ -61,19 +58,4 @@ func renderCat(lines []string, m mood) string {
 		catLines[i] = l + strings.Repeat(" ", w-len(l))
 	}
 	return styleDim.Render(strings.Join(catLines, "\n"))
-}
-
-func cozyGreeting() string {
-	switch h := time.Now().Hour(); {
-	case h < 5:
-		return "still up?"
-	case h < 12:
-		return "good morning"
-	case h < 18:
-		return "good afternoon"
-	case h < 22:
-		return "good evening"
-	default:
-		return "good night"
-	}
 }

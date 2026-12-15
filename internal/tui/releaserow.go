@@ -59,7 +59,7 @@ func releaseQuality(row scoredRow) string {
 }
 
 func rowReadableTitle(row scoredRow) string {
-	if row.computed {
+	if row.readableTitle != "" {
 		return row.readableTitle
 	}
 	return readableReleaseTitle(row.res.Title)
@@ -160,8 +160,4 @@ func (l releaseLayout) renderStyled(title, quality, size, seeds string, header, 
 		line += "  " + styleDim.Render(rest.String())
 	}
 	return line
-}
-
-func releaseHeader(width int) string {
-	return newReleaseLayout(width).render("Release", "Details", "Size", "Availability", true)
 }
