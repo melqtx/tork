@@ -18,7 +18,7 @@ build() {
   export CGO_CXXFLAGS="${CXXFLAGS}"
   export CGO_LDFLAGS="${LDFLAGS}"
   export GOFLAGS="-buildmode=pie -trimpath -mod=readonly -modcacherw"
-  go build -ldflags "-linkmode=external -X main.version=${pkgver}" -o tork ./cmd/tork
+  go build -trimpath -ldflags "-s -w -linkmode=external -X main.version=${pkgver}" -o tork ./cmd/tork
 }
 
 check() {

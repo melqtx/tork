@@ -2,9 +2,15 @@ package session
 
 import (
 	"errors"
+	"os"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+)
+
+const (
+	clipboardRetryInterval = 250 * time.Millisecond
+	clipboardExpireTimeout = 10 * time.Second
 )
 
 // ClipboardRequest asks the attached terminal to copy and reports the result
@@ -28,6 +34,7 @@ type clipboardAckMsg struct {
 	id   uint64
 	ok   bool
 }
+type clipboardRetryMsg uint64
 type clipboardExpiredMsg uint64
 type pendingClipboard struct {
 	Clipboard
@@ -42,6 +49,16 @@ func clipboardReply(reply func(error) tea.Msg, err error) tea.Cmd {
 	return func() tea.Msg { return reply(err) }
 }
 
+func (m *ownerModel) sendActiveClipboard() tea.Cmd {
+	if len(m.clipboard) == 0 || m.peer == nil || m.clipboard[0].peer != m.peer || !m.peer.alive.Load() {
+		return nil
+	}
+	cp := m.clipboard[0].Clipboard
+	m.peer.sendControl(Frame{PID: os.Getpid(), Clipboard: &cp})
+	id := cp.ID
+	return tea.Tick(clipboardRetryInterval, func(time.Time) tea.Msg { return clipboardRetryMsg(id) })
+}
+
 func (m *ownerModel) requestClipboard(msg clipboardRequestMsg) tea.Cmd {
 	if msg.peer == nil || msg.peer != m.peer || !msg.peer.alive.Load() {
 		return clipboardReply(msg.request.Reply, errors.New("clipboard copy cancelled: terminal closed"))
@@ -51,9 +68,26 @@ func (m *ownerModel) requestClipboard(msg clipboardRequestMsg) tea.Cmd {
 	}
 	m.clipboardSeq++
 	id := m.clipboardSeq
-	m.clipboard = append(m.clipboard, pendingClipboard{Clipboard: Clipboard{ID: id, Text: msg.request.Text}, peer: msg.peer, reply: msg.request.Reply})
-	m.publish()
-	return tea.Tick(10*time.Second, func(time.Time) tea.Msg { return clipboardExpiredMsg(id) })
+	wasEmpty := len(m.clipboard) == 0
+	m.clipboard = append(m.clipboard, pendingClipboard{
+		Clipboard: Clipboard{ID: id, Text: msg.request.Text},
+		peer:      msg.peer,
+		reply:     msg.request.Reply,
+	})
+	expire := tea.Tick(clipboardExpireTimeout, func(time.Time) tea.Msg { return clipboardExpiredMsg(id) })
+	if wasEmpty {
+		if retry := m.sendActiveClipboard(); retry != nil {
+			return tea.Batch(expire, retry)
+		}
+	}
+	return expire
+}
+
+func (m *ownerModel) retryClipboard(id uint64) tea.Cmd {
+	if len(m.clipboard) == 0 || m.clipboard[0].ID != id {
+		return nil
+	}
+	return m.sendActiveClipboard()
 }
 
 func (m *ownerModel) finishClipboard(id uint64, err error) tea.Cmd {
@@ -64,8 +98,13 @@ func (m *ownerModel) finishClipboard(id uint64, err error) tea.Cmd {
 		copy(m.clipboard[i:], m.clipboard[i+1:])
 		m.clipboard[len(m.clipboard)-1] = pendingClipboard{}
 		m.clipboard = m.clipboard[:len(m.clipboard)-1]
-		m.publish()
-		return clipboardReply(pending.reply, err)
+		reply := clipboardReply(pending.reply, err)
+		if i == 0 && len(m.clipboard) > 0 {
+			if retry := m.sendActiveClipboard(); retry != nil {
+				return tea.Batch(reply, retry)
+			}
+		}
+		return reply
 	}
 	return nil
 }
