@@ -7,20 +7,17 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 
 	"github.com/PuerkitoBio/goquery"
 )
 
 // X1337 scrapes 1337x. Search results carry only a DetailURL; the magnet is
 // resolved lazily via ResolveMagnet when the user selects a row. Cloudflare
-// blocks surface as ErrBlocked and the next mirror is tried.
+// blocks surface as ErrBlocked and mirrors are raced via hedged MirrorPool.
 type X1337 struct {
 	client  *http.Client
 	mirrors []string
-
-	mu     sync.Mutex
-	active string // first mirror that worked this session
+	pool    *MirrorPool
 }
 
 // Public domains listed by 1337x's official status page. Explicit custom
@@ -57,71 +54,53 @@ func NewX1337(client *http.Client, mirrors []string) *X1337 {
 			seen[mirror] = true
 		}
 	}
-	return &X1337{client: client, mirrors: clean}
+	return &X1337{client: client, mirrors: clean, pool: NewMirrorPool("1337x")}
 }
 
 func (x *X1337) Name() string { return "1337x" }
 
 func (x *X1337) orderedMirrors() []string {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if x.active == "" {
-		return x.mirrors
-	}
-	out := []string{x.active}
-	for _, m := range x.mirrors {
-		if m != x.active {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func (x *X1337) setActive(m string) {
-	x.mu.Lock()
-	x.active = m
-	x.mu.Unlock()
+	return x.pool.Ordered(x.mirrors)
 }
 
 func (x *X1337) Search(ctx context.Context, query string, out chan<- Result) error {
-	var lastErr error
-	for _, mirror := range x.orderedMirrors() {
-		u := fmt.Sprintf("%s/search/%s/1/", mirror, url.PathEscape(query))
-		resp, err := fetch(ctx, x.client, u)
+	if len(x.mirrors) == 0 {
+		return errors.New("1337x: no mirrors configured")
+	}
+	escaped := url.PathEscape(query)
+	type pageDoc struct {
+		doc    *goquery.Document
+		mirror string
+	}
+	won, _, err := RaceMirrors(ctx, x.pool, x.mirrors, func(reqCtx context.Context, mirror string) (pageDoc, error) {
+		u := fmt.Sprintf("%s/search/%s/1/", mirror, escaped)
+		resp, err := fetch(reqCtx, x.client, u)
 		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue // try next mirror, including on ErrBlocked
+			return pageDoc{}, err
 		}
-		doc, err := goquery.NewDocumentFromReader(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = fmt.Errorf("1337x: parse html: %w", err)
-			continue
+		doc, parseErr := goquery.NewDocumentFromReader(resp.Body)
+		DrainAndClose(resp.Body)
+		if parseErr != nil {
+			return pageDoc{}, fmt.Errorf("1337x: parse html: %w", parseErr)
 		}
 		if isCloudflareChallenge(doc) {
-			lastErr = fmt.Errorf("%s: %w", mirror, ErrBlocked)
-			continue
+			return pageDoc{}, fmt.Errorf("%s: %w", mirror, ErrBlocked)
 		}
-		if doc.Find("table.table-list").Length() == 0 && !strings.Contains(strings.ToLower(doc.Find(".box-info-detail").Text()), "no results") {
-			lastErr = ErrResponseFormat
-			continue
+		if doc.FindMatcher(selX1337Table).Length() == 0 && !strings.Contains(strings.ToLower(doc.FindMatcher(selX1337NoResults).Text()), "no results") {
+			return pageDoc{}, ErrResponseFormat
 		}
-		x.setActive(mirror)
-		return x.parseSearchPage(ctx, doc, mirror, out)
+		return pageDoc{doc: doc, mirror: mirror}, nil
+	})
+	if err != nil {
+		return err
 	}
-	if lastErr == nil {
-		lastErr = errors.New("1337x: no mirrors configured")
-	}
-	return lastErr
+	return x.parseSearchPage(ctx, won.doc, won.mirror, out)
 }
 
 func (x *X1337) parseSearchPage(ctx context.Context, doc *goquery.Document, mirror string, out chan<- Result) error {
 	var emitErr error
-	doc.Find("table.table-list tbody tr").EachWithBreak(func(_ int, row *goquery.Selection) bool {
-		link := row.Find("td.name a").FilterFunction(func(_ int, s *goquery.Selection) bool {
+	doc.FindMatcher(selX1337Rows).EachWithBreak(func(_ int, row *goquery.Selection) bool {
+		link := row.FindMatcher(selX1337NameLinks).FilterFunction(func(_ int, s *goquery.Selection) bool {
 			href, _ := s.Attr("href")
 			return strings.HasPrefix(href, "/torrent/")
 		}).First()
@@ -132,18 +111,17 @@ func (x *X1337) parseSearchPage(ctx context.Context, doc *goquery.Document, mirr
 		}
 
 		// size cell nests a span with the seeder count; keep only the leading text
-		sizeCell := row.Find("td.size").Clone()
-		sizeCell.Find("span").Remove()
+		sizeCell := row.FindMatcher(selX1337SizeCell).Clone()
+		sizeCell.FindMatcher(selX1337Span).Remove()
 		size := strings.TrimSpace(sizeCell.Text())
 		r := Result{
 			Title:     title,
 			Size:      size,
 			SizeBytes: parseHumanSize(size),
-
 			DetailURL: mirror + href,
 			Provider:  x.Name(),
 			Category:  iconCategory(row),
-		}.WithSwarm(row.Find("td.seeds").Text(), row.Find("td.leeches").Text())
+		}.WithSwarm(row.FindMatcher(selX1337Seeds).Text(), row.FindMatcher(selX1337Leeches).Text())
 		if err := emit(ctx, out, r); err != nil {
 			emitErr = err
 			return false
@@ -153,24 +131,30 @@ func (x *X1337) parseSearchPage(ctx context.Context, doc *goquery.Document, mirr
 	return emitErr
 }
 
-// ResolveMagnet fetches the detail page and extracts the magnet link.
+// ResolveMagnet fetches the detail page using a streaming HTML tokenizer (no
+// DOM construction) and caches resolved magnets in an in-memory LRU so repeated
+// actions on the same row never re-fetch.
 func (x *X1337) ResolveMagnet(ctx context.Context, r Result) (string, error) {
+	if cached, ok := sharedMagnetCache.Get(r.DetailURL); ok {
+		return cached, nil
+	}
 	resp, err := fetch(ctx, x.client, r.DetailURL)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	defer DrainAndClose(resp.Body)
+
+	magnet, blocked, err := ExtractMagnetFromHTML(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("1337x: parse detail page: %w", err)
 	}
-	if isCloudflareChallenge(doc) {
+	if blocked {
 		return "", fmt.Errorf("%s: %w", r.DetailURL, ErrBlocked)
 	}
-	magnet, ok := doc.Find(`a[href^="magnet:?"]`).First().Attr("href")
-	if !ok {
+	if magnet == "" {
 		return "", errors.New("1337x: no magnet link on detail page")
 	}
+	sharedMagnetCache.Put(r.DetailURL, magnet)
 	return magnet, nil
 }
 
@@ -179,7 +163,7 @@ func (x *X1337) ResolveMagnet(ctx context.Context, r Result) (string, error) {
 // suffix is returned as the category so adult rows are caught even though 1337x
 // exposes no other category field. Best-effort: empty when the icon is absent.
 func iconCategory(row *goquery.Selection) string {
-	cls, ok := row.Find("td.coll-1 a.icon i").First().Attr("class")
+	cls, ok := row.FindMatcher(selX1337Icon).First().Attr("class")
 	if !ok {
 		return ""
 	}
@@ -192,6 +176,6 @@ func iconCategory(row *goquery.Selection) string {
 }
 
 func isCloudflareChallenge(doc *goquery.Document) bool {
-	title := strings.ToLower(doc.Find("title").Text())
+	title := strings.ToLower(doc.FindMatcher(selTitle).Text())
 	return strings.Contains(title, "just a moment") || strings.Contains(title, "attention required")
 }

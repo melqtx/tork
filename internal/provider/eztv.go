@@ -47,7 +47,7 @@ func (e *EZTV) Search(ctx context.Context, query string, out chan<- Result) erro
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer DrainAndClose(resp.Body)
 
 	doc, err := goquery.NewDocumentFromReader(resp.Body)
 	if err != nil {
@@ -57,15 +57,15 @@ func (e *EZTV) Search(ctx context.Context, query string, out chan<- Result) erro
 	if isCloudflareChallenge(doc) {
 		return ErrBlocked
 	}
-	if doc.Find("table.forum_header_border").Length() == 0 {
+	if doc.FindMatcher(selEZTVTable).Length() == 0 {
 		return ErrResponseFormat
 	}
 
 	var emitErr error
-	doc.Find("table.forum_header_border tr.forum_header_border, table.forum_header_border tr[name=hover]").EachWithBreak(func(_ int, row *goquery.Selection) bool {
-		title := strings.TrimSpace(row.Find("td a.epinfo").Text())
-		magnet, _ := row.Find("td a.magnet").Attr("href")
-		if title == "" || !strings.HasPrefix(magnet, "magnet:") {
+	doc.FindMatcher(selEZTVRows).EachWithBreak(func(_ int, row *goquery.Selection) bool {
+		title := strings.TrimSpace(row.FindMatcher(selEZTVEpInfo).Text())
+		magnet, _ := row.FindMatcher(selEZTVMagnet).Attr("href")
+		if title == "" || !hasMagnetPrefix(magnet) {
 			return true
 		}
 		// EZTV serves its "latest torrents" table for unknown queries; only
@@ -73,17 +73,21 @@ func (e *EZTV) Search(ctx context.Context, query string, out chan<- Result) erro
 		if !matchesQuery(title, query) {
 			return true
 		}
-		cells := row.Find("td")
+		cells := row.FindMatcher(selTd)
 		size := strings.TrimSpace(cells.Eq(3).Text())
+		hash := ExtractInfoHashHex(magnet)
+		trackers := ExtractMagnetTrackers(magnet)
 
 		r := Result{
-			Title:     title,
-			Size:      size,
-			SizeBytes: parseHumanSize(size),
-
-			Magnet:   magnet,
-			Provider: e.Name(),
-			Category: "TV",
+			Title:          title,
+			Size:           size,
+			SizeBytes:      parseHumanSize(size),
+			Magnet:         magnet,
+			InfoHashHex:    hash,
+			CachedTrackers: trackers,
+			TrackerCount:   len(trackers),
+			Provider:       e.Name(),
+			Category:       "TV",
 		}.WithSwarm(cells.Eq(5).Text(), "")
 		if err := emit(ctx, out, r); err != nil {
 			emitErr = err

@@ -1,10 +1,9 @@
 package provider
 
 import (
+	"net/url"
 	"sort"
 	"strings"
-
-	"github.com/anacrolix/torrent/metainfo"
 )
 
 // maxMergedTrackers caps a merged tracker list. Every tracker in a magnet is an
@@ -14,35 +13,49 @@ import (
 // pathological cases.
 const maxMergedTrackers = 64
 
-// InfoHash returns the lowercase hex v1 infohash carried by r's magnet, or ""
-// when the result is only a detail-page link or the magnet does not parse.
-//
-// This is the one identity two indexes cannot disagree about: they will spell
-// the title differently, scrape different seeder counts, and file it under
-// different categories, but the same infohash is the same bytes.
+// InfoHash returns the lowercase hex infohash carried by r, using the
+// pre-populated InfoHashHex when set and otherwise extracting directly from
+// r.Magnet with zero allocations for lowercase hex magnets.
 func (r Result) InfoHash() string {
+	if r.InfoHashHex != "" {
+		return r.InfoHashHex
+	}
 	if r.Magnet == "" {
 		return ""
 	}
-	m, err := metainfo.ParseMagnetUri(r.Magnet)
-	if err != nil {
-		return ""
-	}
-	return m.InfoHash.HexString()
+	return ExtractInfoHashHex(r.Magnet)
 }
 
-// Trackers returns the announce URLs carried by r's magnet. After Merge this
-// is the union of every index's list, which is the whole point of merging: the
-// UI can show what a merged row actually bought.
+// Trackers returns the announce URLs carried by r's magnet, returning the
+// cached slice in O(1) when already populated. After Merge this is the union
+// of every index's list, which is the whole point of merging: the UI can show
+// what a merged row actually bought.
 func (r Result) Trackers() []string {
+	if r.CachedTrackers != nil {
+		return r.CachedTrackers
+	}
 	if r.Magnet == "" {
 		return nil
 	}
-	m, err := metainfo.ParseMagnetUri(r.Magnet)
-	if err != nil {
+	if ExtractInfoHashHex(r.Magnet) == "" {
 		return nil
 	}
-	return m.Trackers
+	return ExtractMagnetTrackers(r.Magnet)
+}
+
+// TrackerCountFast returns the number of trackers on r in O(1) when cached or
+// zero-alloc when scanning r.Magnet directly.
+func (r Result) TrackerCountFast() int {
+	if r.TrackerCount > 0 {
+		return r.TrackerCount
+	}
+	if r.CachedTrackers != nil {
+		return len(r.CachedTrackers)
+	}
+	if r.Magnet == "" {
+		return 0
+	}
+	return CountMagnetTrackers(r.Magnet)
 }
 
 // Merge folds other into keep, which must be the same torrent (same infohash)
@@ -56,7 +69,8 @@ func (r Result) Trackers() []string {
 //     record, so a torrent listed three times means three partial views of one
 //     swarm; announcing to the union finds peers that no single listing would
 //     have led us to.
-//   - observations: retain each source's report and use one paired seed/leech
+//   - observations: retain each source's report and use live verified counts,
+//     median consensus (>=3 non-zero observations), or one paired seed/leech
 //     observation for scoring, without treating missing counts as zero.
 //   - trusted: one index vouching for a release is enough.
 //   - size: whichever is known. Identical infohashes are identical bytes, so a
@@ -69,17 +83,17 @@ func (r Result) Trackers() []string {
 // widening the set of trackers we ask about peers.
 func Merge(keep, other Result) Result {
 	out := keep
-	out.Observations = mergeObservations(keep, other)
-	// Use an actual reported pair for scoring. Combining independent maxima
-	// would invent a seed/leech ratio no source observed.
-	best := out.Observations[0]
-	for _, observation := range out.Observations[1:] {
-		if observationBetter(observation, best) {
-			best = observation
+	if out.InfoHashHex == "" {
+		if h := keep.InfoHash(); h != "" {
+			out.InfoHashHex = h
+		} else {
+			out.InfoHashHex = other.InfoHash()
 		}
 	}
-	out.Seeders, out.Leechers = best.Seeders, best.Leechers
-	out.SeedersUnknown, out.LeechersUnknown = best.SeedersUnknown, best.LeechersUnknown
+	out.Observations = mergeObservations(keep, other)
+	out.Seeders, out.Leechers, out.SeedersUnknown, out.LeechersUnknown,
+		out.SeedersVerified, out.VerifiedSeeders, out.VerifiedLeechers = mergeSwarm(keep, other, out.Observations)
+
 	out.Trusted = keep.Trusted || other.Trusted
 	if out.SizeBytes <= 0 && other.SizeBytes > 0 {
 		// Take the scraped string with the byte count, or the row would sort by
@@ -88,6 +102,12 @@ func Merge(keep, other Result) Result {
 	}
 	if strings.TrimSpace(out.Size) == "" {
 		out.Size = other.Size
+	}
+	if out.TorrentURL == "" {
+		out.TorrentURL = other.TorrentURL
+	}
+	if !other.UploadedAt.IsZero() && (out.UploadedAt.IsZero() || other.UploadedAt.Before(out.UploadedAt)) {
+		out.UploadedAt = other.UploadedAt
 	}
 	left, right := NormalizeCategory(keep.Category), NormalizeCategory(other.Category)
 	out.CategoryConflict = keep.CategoryConflict || other.CategoryConflict || (left != "" && right != "" && left != right)
@@ -99,7 +119,10 @@ func Merge(keep, other Result) Result {
 		out.Category = other.Category
 	}
 	out.AlsoOn = mergedSources(keep, other)
-	out.Magnet = unionMagnet(keep.Magnet, other.Magnet)
+	magnet, trackers := unionMagnetFast(keep, other)
+	out.Magnet = magnet
+	out.CachedTrackers = trackers
+	out.TrackerCount = len(trackers)
 	return out
 }
 
@@ -124,6 +147,9 @@ func MergeAll(in []Result) []Result {
 			out = append(out, r)
 			continue
 		}
+		if r.InfoHashHex == "" {
+			r.InfoHashHex = hash
+		}
 		i, ok := at[hash]
 		if !ok {
 			at[hash] = len(out)
@@ -139,11 +165,24 @@ func MergeAll(in []Result) []Result {
 	return out
 }
 
+// keeperOwnSeeders returns the seeder count reported by r's own provider, so
+// betterKeeper remains a strict total order independent of arrival order even
+// after median consensus adjusts r.Seeders on a merged row.
+func keeperOwnSeeders(r Result) int {
+	for _, obs := range r.Observations {
+		if obs.Provider == r.Provider {
+			return obs.Seeders
+		}
+	}
+	return r.Seeders
+}
+
 // betterKeeper reports whether a's listing should front a merged row instead
 // of b's. Deliberately independent of arrival order - see MergeAll.
 func betterKeeper(a, b Result) bool {
-	if a.Seeders != b.Seeders {
-		return a.Seeders > b.Seeders
+	as, bs := keeperOwnSeeders(a), keeperOwnSeeders(b)
+	if as != bs {
+		return as > bs
 	}
 	if len(a.Title) != len(b.Title) {
 		return len(a.Title) > len(b.Title)
@@ -176,30 +215,112 @@ func mergedSources(keep, other Result) []string {
 	return names
 }
 
-// unionMagnet rebuilds keep's magnet carrying both listings' trackers. It
-// returns keep's magnet untouched when either side does not parse or when
-// other adds nothing, so an ordinary result never gets its magnet rewritten
-// for no reason.
+// unionMagnetFast rebuilds keep's magnet carrying both listings' trackers in a
+// single pass without calling metainfo.ParseMagnetUri. It returns keep's magnet
+// byte-identical when either side has no valid infohash or when other adds no
+// new trackers.
+func unionMagnetFast(keep, other Result) (string, []string) {
+	if keep.InfoHash() == "" || other.InfoHash() == "" {
+		return keep.Magnet, keep.CachedTrackers
+	}
+	keepList := keep.Trackers()
+	otherList := other.Trackers()
+
+	merged, added := unionTrackersSinglePass(keepList, otherList)
+	if !added {
+		return keep.Magnet, keepList
+	}
+	return rebuildMagnetTrackers(keep.Magnet, merged), merged
+}
+
+// unionMagnet is retained for compatibility and delegates to single-pass union.
 func unionMagnet(keepMagnet, otherMagnet string) string {
-	km, err := metainfo.ParseMagnetUri(keepMagnet)
-	if err != nil {
-		return keepMagnet
+	m, _ := unionMagnetFast(Result{Magnet: keepMagnet}, Result{Magnet: otherMagnet})
+	return m
+}
+
+// rebuildMagnetTrackers replaces all tr= parameters in magnet with trackers
+// while preserving all non-tracker parameters (xt, dn, ws, etc.) verbatim.
+func rebuildMagnetTrackers(magnet string, trackers []string) string {
+	if !hasMagnetPrefix(magnet) {
+		return magnet
 	}
-	om, err := metainfo.ParseMagnetUri(otherMagnet)
-	if err != nil {
-		return keepMagnet
+	var b strings.Builder
+	b.Grow(len(magnet) + len(trackers)*48)
+	b.WriteString(magnet[:8]) // "magnet:?"
+	first := true
+	rest := magnet[8:]
+	for rest != "" {
+		var param string
+		if idx := strings.IndexByte(rest, '&'); idx >= 0 {
+			param = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			param = rest
+			rest = ""
+		}
+		if param == "" {
+			continue
+		}
+		if len(param) >= 3 && eqFold2(param[0], param[1], 't', 'r') && param[2] == '=' {
+			continue
+		}
+		if !first {
+			b.WriteByte('&')
+		}
+		first = false
+		b.WriteString(param)
 	}
-	// Compare against keep's own deduplicated list, not its raw one. Magnets in
-	// the wild repeat trackers, and against a raw count the dedupe of those
-	// repeats can cancel out a genuinely new tracker - leaving the totals equal
-	// and silently discarding what the other index brought.
-	base := unionTrackers(km.Trackers, nil)
-	merged := unionTrackers(km.Trackers, om.Trackers)
-	if len(merged) == len(base) {
-		return keepMagnet // other added nothing; leave the string byte-identical
+	for _, tr := range trackers {
+		if !first {
+			b.WriteByte('&')
+		}
+		first = false
+		b.WriteString("tr=")
+		b.WriteString(url.QueryEscape(tr))
 	}
-	km.Trackers = merged
-	return km.String()
+	return b.String()
+}
+
+// unionTrackersSinglePass computes the deduplicated sorted union of a and b in
+// a single pass, reporting whether b contributed any tracker absent from a.
+func unionTrackersSinglePass(a, b []string) ([]string, bool) {
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, tr := range a {
+		tr = strings.TrimSpace(tr)
+		key := trackerKey(tr)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, tr)
+	}
+	added := false
+	for _, tr := range b {
+		tr = strings.TrimSpace(tr)
+		key := trackerKey(tr)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, tr)
+		added = true
+	}
+	if !added {
+		return out, false
+	}
+	sort.Strings(out)
+	if len(out) > maxMergedTrackers {
+		out = out[:maxMergedTrackers]
+	}
+	return out, true
 }
 
 // unionTrackers is the deduplicated set of both announce lists, sorted.
@@ -211,22 +332,12 @@ func unionMagnet(keepMagnet, otherMagnet string) string {
 // every tracker in a magnet gets announced to - so there is nothing to lose by
 // fixing one.
 func unionTrackers(a, b []string) []string {
-	seen := make(map[string]bool, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
-	for _, list := range [][]string{a, b} {
-		for _, tr := range list {
-			tr = strings.TrimSpace(tr)
-			key := trackerKey(tr)
-			if key == "" || seen[key] {
-				continue
-			}
-			seen[key] = true
-			out = append(out, tr)
+	out, added := unionTrackersSinglePass(a, b)
+	if !added {
+		sort.Strings(out)
+		if len(out) > maxMergedTrackers {
+			out = out[:maxMergedTrackers]
 		}
-	}
-	sort.Strings(out)
-	if len(out) > maxMergedTrackers {
-		out = out[:maxMergedTrackers]
 	}
 	return out
 }

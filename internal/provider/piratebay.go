@@ -10,13 +10,15 @@ import (
 	"strings"
 )
 
-// pirateBayMirrors are apibay-compatible hosts tried in order. apibay.org is
-// the canonical one; ISPs frequently block it, so the fallbacks matter.
+// pirateBayMirrors are apibay-compatible hosts tried via hedged MirrorPool.
+// apibay.org is the canonical one; ISPs frequently block it, so the fallbacks matter.
 var pirateBayMirrors = []string{
 	"https://apibay.org",
 	"https://thepiratebay.zone/apibay",
 	"https://piratebay.party/apibay",
 }
+
+const zeroHash40 = "0000000000000000000000000000000000000000"
 
 var (
 	tpbMovieCats = map[int]bool{201: true, 202: true, 207: true, 209: true}
@@ -27,6 +29,7 @@ type PirateBay struct {
 	client    *http.Client
 	name      string
 	bases     []string
+	pool      *MirrorPool
 	cats      map[int]bool
 	browseURL string
 }
@@ -59,7 +62,14 @@ func newPirateBay(client *http.Client, name string, bases []string, cats map[int
 	if len(clean) == 0 {
 		clean = pirateBayMirrors
 	}
-	return &PirateBay{client: client, name: name, bases: clean, cats: cats, browseURL: browseURL}
+	return &PirateBay{
+		client:    client,
+		name:      name,
+		bases:     clean,
+		pool:      NewMirrorPool(name),
+		cats:      cats,
+		browseURL: browseURL,
+	}
 }
 
 func (p *PirateBay) Name() string { return p.name }
@@ -79,57 +89,36 @@ type apibayItem struct {
 
 func (p *PirateBay) Search(ctx context.Context, query string, out chan<- Result) error {
 	q := strings.TrimSpace(query)
-
-	var lastErr error
-	for _, base := range p.bases {
-		u := base + p.browseURL
-		if q != "" {
-			// apibay's q.php wants %20 for spaces (url.QueryEscape uses '+',
-			// which some backends treat literally and return nothing).
-			u = base + "/q.php?q=" + queryEscapeSpace(q)
-		}
-		items, err := p.fetchItems(ctx, u)
-		if err != nil {
-			lastErr = err
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			continue // try next mirror
-		}
-		emitted := 0
-		eligible := 0
-		for _, it := range items {
-			if it.ID == "0" && it.InfoHash == strings.Repeat("0", 40) {
-				continue
-			}
-			if q != "" && p.cats != nil && !p.cats[atoiDefault(string(it.Category))] {
-				continue
-			}
-			eligible++
-			r, ok := p.resultFromItem(it)
-			if !ok {
-				continue
-			}
-			if err := emit(ctx, out, r); err != nil {
-				return err
-			}
-			emitted++
-		}
-		if eligible > 0 && emitted == 0 {
-			lastErr = ErrResponseFormat
-			continue
-		}
-		return nil // first working mirror wins
+	path := p.browseURL
+	if q != "" {
+		// apibay's q.php wants %20 for spaces (url.QueryEscape uses '+',
+		// which some backends treat literally and return nothing).
+		path = "/q.php?q=" + queryEscapeSpace(q)
 	}
-	return lastErr
+
+	results, _, err := RaceMirrors(ctx, p.pool, p.bases, func(reqCtx context.Context, base string) ([]Result, error) {
+		return p.fetchResults(reqCtx, base+path, q)
+	})
+	if err != nil {
+		return err
+	}
+	for _, r := range results {
+		if err := emit(ctx, out, r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (p *PirateBay) fetchItems(ctx context.Context, u string) ([]apibayItem, error) {
+// fetchResults decodes and converts apibay JSON in a single pass (no double
+// resultFromItem calls or metainfo.ParseMagnetUri round-trips).
+func (p *PirateBay) fetchResults(ctx context.Context, u, q string) ([]Result, error) {
 	resp, err := fetch(ctx, p.client, u)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer DrainAndClose(resp.Body)
+
 	var items []apibayItem
 	if err := json.NewDecoder(resp.Body).Decode(&items); err != nil {
 		return nil, fmt.Errorf("%s: decode api: %w", p.name, err)
@@ -137,20 +126,39 @@ func (p *PirateBay) fetchItems(ctx context.Context, u string) ([]apibayItem, err
 	if items == nil {
 		return nil, ErrResponseFormat
 	}
-	if len(items) > 0 {
-		valid := false
-		for _, item := range items {
-			if _, ok := p.resultFromItem(item); ok {
-				valid = true
-				break
-			}
-		}
-		emptySentinel := len(items) == 1 && items[0].ID == "0" && items[0].InfoHash == strings.Repeat("0", 40)
-		if !valid && !emptySentinel {
-			return nil, ErrResponseFormat
-		}
+	if len(items) == 0 {
+		return nil, nil
 	}
-	return items, nil
+	if len(items) == 1 && items[0].ID == "0" && items[0].InfoHash == zeroHash40 {
+		return nil, nil
+	}
+
+	out := make([]Result, 0, len(items))
+	anyValid := false
+	eligible := 0
+	for _, it := range items {
+		if it.ID == "0" && it.InfoHash == zeroHash40 {
+			continue
+		}
+		hash := NormalizeInfoHashHex(strings.TrimSpace(it.InfoHash))
+		if hash == "" || it.ID == "0" {
+			if q == "" || p.cats == nil || p.cats[atoiDefault(string(it.Category))] {
+				eligible++
+			}
+			continue
+		}
+		anyValid = true
+		catID := atoiDefault(string(it.Category))
+		if q != "" && p.cats != nil && !p.cats[catID] {
+			continue
+		}
+		eligible++
+		out = append(out, p.buildResult(it, hash, catID))
+	}
+	if !anyValid || (eligible > 0 && len(out) == 0) {
+		return nil, ErrResponseFormat
+	}
+	return out, nil
 }
 
 // queryEscapeSpace percent-encodes a query but emits %20 for spaces.
@@ -158,30 +166,25 @@ func queryEscapeSpace(q string) string {
 	return strings.ReplaceAll(url.QueryEscape(q), "+", "%20")
 }
 
-func (p *PirateBay) resultFromItem(it apibayItem) (Result, bool) {
-	hash := strings.TrimSpace(it.InfoHash)
-	if hash == "" || hash == "0000000000000000000000000000000000000000" || it.ID == "0" {
-		return Result{}, false
-	}
+func (p *PirateBay) buildResult(it apibayItem, hash string, catID int) Result {
 	title := strings.TrimSpace(it.Name)
 	if title == "" {
 		title = hash
 	}
-	magnet := BuildMagnet(hash, title, DefaultTrackers)
-	if (Result{Magnet: magnet}).InfoHash() == "" {
-		return Result{}, false
-	}
 	sizeBytes := int64Default(string(it.Size))
 	return Result{
-		Title:     title,
-		Size:      humanSize(sizeBytes),
-		SizeBytes: sizeBytes,
-
-		Magnet:   magnet,
-		Provider: p.name,
-		Category: pirateBayCategory(atoiDefault(string(it.Category))),
-		Trusted:  isTrustedTPBStatus(it.Status),
-	}.WithSwarm(string(it.Seeders), string(it.Leechers)), true
+		Title:          title,
+		Size:           humanSize(sizeBytes),
+		SizeBytes:      sizeBytes,
+		Magnet:         BuildMagnet(hash, title, DefaultTrackers),
+		InfoHashHex:    hash,
+		CachedTrackers: DefaultTrackers,
+		TrackerCount:   len(DefaultTrackers),
+		UploadedAt:     parseUploadTime(string(it.Added)),
+		Provider:       p.name,
+		Category:       pirateBayCategory(catID),
+		Trusted:        isTrustedTPBStatus(it.Status),
+	}.WithSwarm(string(it.Seeders), string(it.Leechers))
 }
 
 // isTrustedTPBStatus reports whether apibay's uploader status marks a release

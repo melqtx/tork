@@ -67,19 +67,76 @@ func TestEZTVAPICanaryAndIMDbQueriesAvoidTitleLookup(t *testing.T) {
 	}
 }
 
-func TestEZTVEmptyShowLookupStillVerifiesSource(t *testing.T) {
+func TestEZTVEmptyShowLookupSkipsRedundantProbe(t *testing.T) {
+	var apiCalls atomic.Int32
+	p := localEZTV(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/search/") {
+			w.Write([]byte(`[]`))
+			return
+		}
+		apiCalls.Add(1)
+		w.Write([]byte(`{"torrents_count":0,"torrents":[]}`))
+	})
+	if err := p.Search(context.Background(), "nonexistent show", make(chan Result, 2)); err != nil {
+		t.Fatalf("empty show lookup failed: %v", err)
+	}
+	if apiCalls.Load() != 0 {
+		t.Fatalf("expected 0 redundant EZTV API probes on empty show lookup, got %d", apiCalls.Load())
+	}
+}
+
+func TestEZTVInvalidAPIResponseReturnsFormatError(t *testing.T) {
 	for _, body := range []string{`{"error":"unavailable"}`, `{"torrents_count":1}`, `{"torrents_count":1,"torrents":[{"title":"bad hash","hash":"invalid"}]}`} {
 		p := localEZTV(t, func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/search/") {
-				w.Write([]byte(`[]`))
-				return
-			}
 			w.Write([]byte(body))
 		})
-		err := p.Search(context.Background(), "nonexistent show", make(chan Result, 2))
+		err := p.Search(context.Background(), "tt1234567", make(chan Result, 2))
 		if !errors.Is(err, ErrResponseFormat) {
 			t.Fatalf("invalid source response reported success: %v", err)
 		}
+	}
+}
+
+func TestEZTVParallelFanOutAndTVMazeCacheAndPage2Skip(t *testing.T) {
+	var lookupCalls, page2Calls atomic.Int32
+	p := localEZTV(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/search/shows":
+			lookupCalls.Add(1)
+			w.Write([]byte(`[
+				{"show":{"name":"TestShow","premiered":"2020-01-01","externals":{"imdb":"tt1111111"}}},
+				{"show":{"name":"TestShow","premiered":"2021-01-01","externals":{"imdb":"tt2222222"}}}
+			]`))
+		case "/api/get-torrents":
+			if r.URL.Query().Get("page") == "2" {
+				page2Calls.Add(1)
+				w.Write([]byte(`{"torrents_count":150,"torrents":[]}`))
+				return
+			}
+			id := r.URL.Query().Get("imdb_id")
+			// Return 10 matching rows so page 2 is skipped despite total=150.
+			var items []string
+			for i := 0; i < 10; i++ {
+				h := strings.Repeat(id[len(id)-1:], 38) + string([]byte{'0' + byte(i/10), '0' + byte(i%10)})
+				items = append(items, `{"title":"TestShow S01E01 1080p","hash":"`+h+`","size_bytes":1000,"seeds":10,"peers":2,"date_released_unix":1700000000}`)
+			}
+			w.Write([]byte(`{"torrents_count":150,"torrents":[` + strings.Join(items, ",") + `]}`))
+		}
+	})
+	rows := collect(t, p, "TestShow")
+	if len(rows) != 20 {
+		t.Fatalf("got %d rows from 2 parallel IMDb IDs, want 20", len(rows))
+	}
+	if rows[0].UploadedAt.IsZero() {
+		t.Error("expected UploadedAt populated from date_released_unix")
+	}
+	if page2Calls.Load() != 0 {
+		t.Fatalf("expected page 2 to be skipped when >=10 matches found on page 1, got %d calls", page2Calls.Load())
+	}
+	// Second search should hit the TVmaze cache (no additional lookup call).
+	_ = collect(t, p, "TestShow")
+	if lookupCalls.Load() != 1 {
+		t.Fatalf("expected TVmaze lookup to be cached (1 call), got %d", lookupCalls.Load())
 	}
 }
 
