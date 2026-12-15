@@ -4,6 +4,12 @@ package filemove
 
 import "errors"
 
-func Rename(_, _ string) error {
-	return errors.New("safe file moves are unsupported on this platform")
+var errUnsupportedRename = errors.New("safe file moves are unsupported on this platform")
+
+func renameNoReplace(_, _ string) error {
+	return errUnsupportedRename
+}
+
+func isCrossDevice(err error) bool {
+	return errors.Is(err, errUnsupportedRename)
 }

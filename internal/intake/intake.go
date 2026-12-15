@@ -35,6 +35,7 @@ type Target struct {
 var (
 	reHexInfoHash    = regexp.MustCompile(`(?i)^[0-9a-f]{40}$`)
 	reBase32InfoHash = regexp.MustCompile(`(?i)^[a-z2-7]{32}$`)
+	reHexV2InfoHash  = regexp.MustCompile(`(?i)^[0-9a-f]{64}$`)
 )
 
 // DetectCLI accepts every supported explicit positional input. Any existing
@@ -74,6 +75,11 @@ func detect(raw string, allowAnyExistingFile bool) (Target, bool, error) {
 	if reHexInfoHash.MatchString(raw) || reBase32InfoHash.MatchString(raw) {
 		return Target{
 			Kind: InfoHash, Value: provider.BuildMagnet(raw, "", provider.DefaultTrackers),
+		}, true, nil
+	}
+	if reHexV2InfoHash.MatchString(raw) {
+		return Target{
+			Kind: InfoHash, Value: buildV2Magnet(raw, provider.DefaultTrackers),
 		}, true, nil
 	}
 	if u, ok := automaticTorrentURL(raw); ok {
@@ -139,6 +145,17 @@ func magnetName(raw string) string {
 		return ""
 	}
 	return u.Query().Get("dn")
+}
+
+func buildV2Magnet(infoHash string, trackers []string) string {
+	var b strings.Builder
+	b.WriteString("magnet:?xt=urn:btmh:1220")
+	b.WriteString(strings.ToLower(infoHash))
+	for _, tr := range trackers {
+		b.WriteString("&tr=")
+		b.WriteString(url.QueryEscape(tr))
+	}
+	return b.String()
 }
 
 func urlName(u *url.URL) string {

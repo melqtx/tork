@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // a Debian-style Apache autoindex listing.
@@ -582,5 +584,45 @@ func TestUbuntuLTSVersionsNewestFirst(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("got %v, want %v", got, want)
 		}
+	}
+}
+
+func TestResolveTTLCache(t *testing.T) {
+	clearResolveCache()
+	t.Cleanup(clearResolveCache)
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Write([]byte(`<a href="debian-12.7.0-amd64-netinst.iso.torrent">d</a>`))
+	}))
+	defer ts.Close()
+
+	d := Distro{ID: "debian", Name: "Debian", IndexURL: ts.URL + "/", Match: []string{".torrent", "amd64", "netinst"}}
+	first, err := Resolve(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := Resolve(context.Background(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second {
+		t.Fatalf("cached image mismatch: %+v vs %+v", first, second)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("server hits = %d, want 1 (TTL cache should avoid repeat fetch)", hits.Load())
+	}
+	// Expire entry and confirm it refetches.
+	resolveCacheMu.Lock()
+	key := cacheKeyForDistro(d)
+	entry := resolveCache[key]
+	entry.expires = time.Now().Add(-time.Second)
+	resolveCache[key] = entry
+	resolveCacheMu.Unlock()
+	if _, err := Resolve(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("server hits after expiry = %d, want 2", hits.Load())
 	}
 }

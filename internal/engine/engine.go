@@ -1,5 +1,5 @@
 // Package engine wraps anacrolix/torrent: adding magnets, progress
-// snapshots, seeding/pause toggles, and resume via bolt piece completion.
+// snapshots, seeding/pause toggles, and resume via cached bitset piece completion.
 package engine
 
 import (
@@ -8,15 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/anacrolix/dht/v2"
 	analog "github.com/anacrolix/log"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -26,6 +29,7 @@ import (
 	"github.com/melqtx/tork/internal/config"
 	"github.com/melqtx/tork/internal/intake"
 	"github.com/melqtx/tork/internal/metacache"
+	"github.com/melqtx/tork/internal/provider"
 )
 
 type TorrentState int
@@ -97,6 +101,7 @@ type Snapshot struct {
 	BytesCompleted int64
 	Length         int64 // 0 until metadata arrives
 	SpeedBps       float64
+	UploadSpeedBps float64
 	ETA            time.Duration // 0 when unknown or done
 	PeersActive    int
 	PeersTotal     int
@@ -184,7 +189,8 @@ type item struct {
 	t              *torrent.Torrent // nil while paused
 	magnet         string
 	name           string // last known name, survives pause
-	downloadDir    string
+	downloadDir    string // desired destination folder
+	storageDir     string // directory currently bound to t's storage
 	dataPath       string
 	length         int64 // last known length
 	done           int64 // last known completed bytes
@@ -192,12 +198,15 @@ type item struct {
 	preview        bool // fetched metadata only; awaiting StartDownload
 	seeding        bool
 	noSeedApplied  bool  // connections already capped for a completed non-seeding item
+	storageReady   bool  // cached completion readiness to avoid 2Hz PieceStateRuns scans
 	excluded       []int // file indices not to download
 	selectedBytes  int64 // sum of non-excluded file lengths (0 until applied)
 	metadataSource MetadataSource
+	metadataCached bool // true once metainfo is loaded from or persisted to metacache
 	metadataStart  time.Time
 	trackerCount   int
 	samples        ring
+	uploadSamples  ring
 	verifying      bool
 	verifyCancel   context.CancelFunc
 }
@@ -208,19 +217,88 @@ type Engine struct {
 	directMaxConnections int
 	directMinChunkSize   int64
 	pc                   storage.PieceCompletion
-	mu                   sync.Mutex
-	items                map[metainfo.Hash]*item
-	direct               map[metainfo.Hash]*directItem // plain-HTTPS downloads (see direct.go)
-	dwg                  sync.WaitGroup                // running direct-download goroutines
-	mwg                  sync.WaitGroup                // metadata-ready/cache goroutines
-	vwg                  sync.WaitGroup                // manual verification calls
-	pcClose              func()                        // bolt piece-completion closer
-	closing              bool
+
+	storagesMu sync.RWMutex
+	storages   map[string]storage.ClientImpl
+
+	mu      sync.RWMutex
+	items   map[metainfo.Hash]*item
+	direct  map[metainfo.Hash]*directItem // plain-HTTPS downloads (see direct.go)
+	dwg     sync.WaitGroup                // running direct-download goroutines
+	mwg     sync.WaitGroup                // metadata-ready/cache goroutines
+	vwg     sync.WaitGroup                // manual verification calls
+	dhtWG   sync.WaitGroup                // periodic DHT table saver
+	pcClose func()                        // piece-completion closer
+	closeCh chan struct{}
+	closing bool
+
+	dhtNodeID    [20]byte
+	hasDHTNodeID bool
+
+	metaReady        chan metainfo.Hash
+	prefetchMu       sync.Mutex
+	prefetchInFlight map[metainfo.Hash]struct{}
 
 	torrentHTTP *http.Client
 	directHTTP  *http.Client
 	strictProxy bool
 	metainfo    *metacache.Cache
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func transferRateBurst(limit int64) int {
+	const (
+		minBurst = 64 << 10
+		midBurst = 1 << 20
+		maxBurst = 8 << 20
+	)
+	burst := limit / 5
+	if limit >= midBurst {
+		if burst < midBurst {
+			burst = midBurst
+		}
+		if burst > maxBurst {
+			burst = maxBurst
+		}
+		return int(burst)
+	}
+	if burst < minBurst {
+		burst = minBurst
+	}
+	if burst > midBurst {
+		burst = midBurst
+	}
+	return int(burst)
+}
+
+func applyEngineDefaults(cc *torrent.ClientConfig, tuning config.TorrentTuningConfig) {
+	cc.DialRateLimiter = rate.NewLimiter(80, 100)
+	cc.HalfOpenConnsPerTorrent = 60
+	cc.TotalHalfOpenConns = 250
+	cc.TorrentPeersHighWater = 1000
+	if tuning.PeerLowWater == 0 && tuning.PeerHighWater > 0 && tuning.PeerHighWater < 100 {
+		// Preserve library low-water (50) when user explicitly picked a smaller
+		// high-water without setting low-water.
+	} else {
+		cc.TorrentPeersLowWater = 100
+	}
+	cc.NominalDialTimeout = 6 * time.Second
+	cc.MinDialTimeout = 2 * time.Second
+	cc.HandshakesTimeout = 3 * time.Second
+	cc.DropDuplicatePeerIds = true
+	cc.DisableWebtorrent = true
+	cc.PieceHashersPerTorrent = clampInt(runtime.NumCPU(), 4, 8)
+	cc.MaxUnverifiedBytes = 256 << 20
+	cc.Slogger = slog.New(slog.DiscardHandler)
 }
 
 func applyTorrentTuning(cc *torrent.ClientConfig, tuning config.TorrentTuningConfig) error {
@@ -277,12 +355,11 @@ func applyTorrentTuning(cc *torrent.ClientConfig, tuning config.TorrentTuningCon
 	if cc.TorrentPeersLowWater > cc.TorrentPeersHighWater {
 		return fmt.Errorf("torrent_tuning peer_low_water (%d) exceeds peer_high_water (%d)", cc.TorrentPeersLowWater, cc.TorrentPeersHighWater)
 	}
-	const transferBurst = 1 << 20
 	if tuning.DownloadRateLimit > 0 {
-		cc.DownloadRateLimiter = rate.NewLimiter(rate.Limit(tuning.DownloadRateLimit), transferBurst)
+		cc.DownloadRateLimiter = rate.NewLimiter(rate.Limit(tuning.DownloadRateLimit), transferRateBurst(tuning.DownloadRateLimit))
 	}
 	if tuning.UploadRateLimit > 0 {
-		cc.UploadRateLimiter = rate.NewLimiter(rate.Limit(tuning.UploadRateLimit), transferBurst)
+		cc.UploadRateLimiter = rate.NewLimiter(rate.Limit(tuning.UploadRateLimit), transferRateBurst(tuning.UploadRateLimit))
 	}
 	cc.DisableAggressiveUpload = tuning.DisableAggressiveUpload
 	cc.NoUpload = tuning.NoUpload
@@ -295,7 +372,10 @@ func New(cfg *config.Config) (*Engine, error) {
 		return nil, err
 	}
 	dbPath := filepath.Join(cfg.PieceCompletionDir(), ".torrent.bolt.db")
-	pc, err := storage.NewBoltPieceCompletion(cfg.PieceCompletionDir())
+	_, statErr := os.Stat(dbPath)
+	hadLegacyBolt := statErr == nil
+
+	boltPC, err := storage.NewBoltPieceCompletion(cfg.PieceCompletionDir())
 	if err != nil {
 		if strings.Contains(err.Error(), "timeout") {
 			// a lock timeout means another instance holds the data dir - do
@@ -306,18 +386,27 @@ func New(cfg *config.Config) (*Engine, error) {
 		// otherwise the db is corrupt: preserve it and start fresh (downloads
 		// simply re-verify against data on disk).
 		_ = os.Rename(dbPath, dbPath+".corrupt")
-		pc, err = storage.NewBoltPieceCompletion(cfg.PieceCompletionDir())
+		hadLegacyBolt = false
+		boltPC, err = storage.NewBoltPieceCompletion(cfg.PieceCompletionDir())
 		if err != nil {
 			return nil, fmt.Errorf("open piece completion db: %w", err)
 		}
 		fmt.Fprintf(os.Stderr, "tork: piece database was corrupt; reset it (downloads will re-verify). old file: %s.corrupt\n", dbPath)
 	}
+	pc := NewCachedPieceCompletion(cfg.PieceCompletionDir(), boltPC, hadLegacyBolt)
+
+	defaultDir := cfg.DownloadDir
+	if abs, absErr := filepath.Abs(defaultDir); absErr == nil {
+		defaultDir = abs
+	}
+	defaultStorage := newDirStorage(defaultDir, pc)
 
 	cc := torrent.NewDefaultClientConfig()
-	cc.DataDir = cfg.DownloadDir
+	cc.DataDir = defaultDir
 	cc.Seed = cfg.SeedAfterComplete
 	cc.ListenPort = cfg.ListenPort
-	cc.DefaultStorage = storage.NewFileWithCompletion(cfg.DownloadDir, pc)
+	cc.DefaultStorage = defaultStorage
+	applyEngineDefaults(cc, cfg.TorrentTuning)
 	if cfg.MaxConnections > 0 {
 		cc.EstablishedConnsPerTorrent = cfg.MaxConnections
 	}
@@ -325,10 +414,14 @@ func New(cfg *config.Config) (*Engine, error) {
 		pc.Close()
 		return nil, err
 	}
-	runtime := cfg.ProxyRuntime()
-	strictProxy := runtime != nil && runtime.Enabled()
+
+	proxyRT := cfg.ProxyRuntime()
+	strictProxy := proxyRT != nil && proxyRT.Enabled()
 	torrentHTTP := torrentClient
 	directHTTP := directClient
+
+	var dhtNodeID [20]byte
+	var hasDHTNodeID bool
 	if strictProxy {
 		// SOCKS5 is TCP-only. Do not leave a second, direct transport path
 		// around for DHT, uTP, UDP trackers, inbound peers, or WebRTC.
@@ -339,13 +432,36 @@ func New(cfg *config.Config) (*Engine, error) {
 		cc.AcceptPeerConnections = false
 		cc.DialForPeerConns = false
 		cc.DisableWebtorrent = true
-		cc.HTTPDialContext = runtime.DialContext
-		cc.TrackerDialContext = runtime.DialContext
+		cc.HTTPDialContext = proxyRT.DialContext
+		cc.TrackerDialContext = proxyRT.DialContext
 		cc.TrackerListenPacket = func(_, _ string) (net.PacketConn, error) {
 			return nil, errors.New("UDP trackers are disabled in strict SOCKS5 mode")
 		}
-		torrentHTTP = runtime.HTTPClient(30*time.Second, 0)
-		directHTTP = runtime.HTTPClient(0, 30*time.Second)
+		torrentHTTP = proxyRT.HTTPClient(30*time.Second, 0)
+		directHTTP = proxyRT.HTTPClient(0, 30*time.Second)
+	} else {
+		var savedNodes []string
+		dhtNodeID, hasDHTNodeID, savedNodes = loadDHTState(cfg.PieceCompletionDir())
+		if hasDHTNodeID {
+			idCopy := dhtNodeID
+			cc.ConfigureAnacrolixDhtServer = func(sc *dht.ServerConfig) {
+				copy(sc.NodeId[:], idCopy[:])
+			}
+		}
+		nodesCopy := savedNodes
+		cc.DhtStartingNodes = func(network string) dht.StartingNodesGetter {
+			return func() ([]dht.Addr, error) {
+				addrs := savedDHTAddrs(nodesCopy, network)
+				global, gErr := dht.GlobalBootstrapAddrs(network)
+				if gErr == nil {
+					addrs = append(addrs, global...)
+				}
+				if len(addrs) == 0 && gErr != nil {
+					return nil, gErr
+				}
+				return addrs, nil
+			}
+		}
 	}
 	// the TUI owns the terminal; drop anacrolix's stderr logging entirely
 	silent := analog.NewLogger("tork")
@@ -360,22 +476,54 @@ func New(cfg *config.Config) (*Engine, error) {
 	if strictProxy {
 		// DisableTCP prevents a direct listener. AddDialer restores only an
 		// outbound TCP route, and Runtime routes every dial through SOCKS5.
-		client.AddDialer(runtime)
+		client.AddDialer(proxyRT)
 	}
-	return &Engine{
+	eng := &Engine{
 		client:               client,
 		cfg:                  cfg,
 		directMaxConnections: cfg.Direct.MaxConnections,
 		directMinChunkSize:   directMinChunkSize,
 		pc:                   pc,
+		storages:             map[string]storage.ClientImpl{defaultDir: defaultStorage},
 		items:                make(map[metainfo.Hash]*item),
 		direct:               make(map[metainfo.Hash]*directItem),
 		pcClose:              func() { pc.Close() },
+		closeCh:              make(chan struct{}),
+		dhtNodeID:            dhtNodeID,
+		hasDHTNodeID:         hasDHTNodeID,
+		metaReady:            make(chan metainfo.Hash, 64),
 		torrentHTTP:          torrentHTTP,
 		directHTTP:           directHTTP,
 		strictProxy:          strictProxy,
 		metainfo:             metacache.New(cfg),
-	}, nil
+	}
+	if !strictProxy {
+		eng.dhtWG.Add(1)
+		go eng.dhtSaveLoop()
+	}
+	return eng, nil
+}
+
+func newDirStorage(dir string, pc storage.PieceCompletion) storage.ClientImpl {
+	return storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir:   dir,
+		PieceCompletion: pc,
+		Logger:          slog.New(slog.DiscardHandler),
+	})
+}
+
+func (e *Engine) dhtSaveLoop() {
+	defer e.dhtWG.Done()
+	ticker := time.NewTicker(dhtSaveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			saveDHTState(e.cfg.PieceCompletionDir(), e.client, e.dhtNodeID, e.hasDHTNodeID)
+		case <-e.closeCh:
+			return
+		}
+	}
 }
 
 func (e *Engine) normalizeOptions(opts AddOptions) AddOptions {
@@ -394,7 +542,46 @@ func (e *Engine) normalizeOptions(opts AddOptions) AddOptions {
 }
 
 func (e *Engine) storageForDir(dir string) storage.ClientImpl {
-	return storage.NewFileWithCompletion(dir, e.pc)
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	} else {
+		dir = filepath.Clean(dir)
+	}
+	e.storagesMu.RLock()
+	if st, ok := e.storages[dir]; ok {
+		e.storagesMu.RUnlock()
+		return st
+	}
+	e.storagesMu.RUnlock()
+
+	e.storagesMu.Lock()
+	defer e.storagesMu.Unlock()
+	if e.storages == nil {
+		e.storages = make(map[string]storage.ClientImpl)
+	}
+	if st, ok := e.storages[dir]; ok {
+		return st
+	}
+	st := newDirStorage(dir, e.pc)
+	e.storages[dir] = st
+	return st
+}
+
+// MetaReadyNotify returns a channel that receives a torrent's infohash as soon
+// as its metadata becomes available, allowing previews to refresh immediately
+// without waiting for polling ticks.
+func (e *Engine) MetaReadyNotify() <-chan metainfo.Hash {
+	return e.metaReady
+}
+
+func (e *Engine) notifyMetaReady(h metainfo.Hash) {
+	if e.metaReady == nil {
+		return
+	}
+	select {
+	case e.metaReady <- h:
+	default:
+	}
 }
 
 // Add starts downloading a magnet, skipping the given file indices (nil =
@@ -416,21 +603,21 @@ func (e *Engine) addMagnetWithOptions(magnet string, opts AddOptions) (metainfo.
 	if err != nil {
 		return metainfo.Hash{}, false, err
 	}
-	e.mu.Lock()
+	e.mu.RLock()
 	if existing, ok := e.items[metainfo.Hash(spec.InfoHash)]; ok {
 		opts.DownloadDir = existing.downloadDir
 		seed := existing.seeding
 		opts.Seed = &seed
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	if opts.Preview && !spec.InfoHash.IsZero() {
 		h := metainfo.Hash(spec.InfoHash)
-		e.mu.Lock()
+		e.mu.RLock()
 		if _, ok := e.items[h]; ok {
-			e.mu.Unlock()
+			e.mu.RUnlock()
 			return h, false, nil
 		}
-		e.mu.Unlock()
+		e.mu.RUnlock()
 	}
 	magnetSpec := spec
 	metadataSource := MetadataPeers
@@ -454,6 +641,7 @@ func (e *Engine) addMagnetWithOptions(magnet string, opts AddOptions) (metainfo.
 		e.metainfo.Discard(metainfo.Hash(magnetSpec.InfoHash))
 		spec = magnetSpec
 		metadataSource = MetadataPeers
+		cacheHit = false
 		e.prepareSpec(spec, opts.DownloadDir)
 		t, _, err = e.client.AddTorrentSpec(spec)
 	}
@@ -469,12 +657,18 @@ func (e *Engine) addMagnetWithOptions(magnet string, opts AddOptions) (metainfo.
 			existing.paused = false
 			existing.preview = opts.Preview
 			existing.downloadDir = opts.DownloadDir
+			existing.storageDir = opts.DownloadDir
 			existing.seeding = *opts.Seed
 			existing.noSeedApplied = false
+			existing.storageReady = false
 			existing.metadataSource = metadataSource
+			existing.metadataCached = cacheHit
 			existing.metadataStart = time.Now()
 			existing.trackerCount = trackerCount(spec.Trackers)
 			e.startWhenReady(t, h)
+			if !cacheHit && len(magnetSpec.PeerAddrs) == 0 {
+				e.raceMetaCache(t, h)
+			}
 		}
 		e.mu.Unlock()
 		return h, false, nil
@@ -483,16 +677,21 @@ func (e *Engine) addMagnetWithOptions(magnet string, opts AddOptions) (metainfo.
 		t:              t,
 		magnet:         magnet,
 		downloadDir:    opts.DownloadDir,
+		storageDir:     opts.DownloadDir,
 		seeding:        *opts.Seed,
 		excluded:       opts.Excluded,
 		preview:        opts.Preview,
 		metadataSource: metadataSource,
+		metadataCached: cacheHit,
 		metadataStart:  time.Now(),
 		trackerCount:   trackerCount(spec.Trackers),
 	}
 	e.mu.Unlock()
 
 	e.startWhenReady(t, h)
+	if !cacheHit && len(magnetSpec.PeerAddrs) == 0 {
+		e.raceMetaCache(t, h)
+	}
 	return h, true, nil
 }
 
@@ -522,13 +721,13 @@ func (e *Engine) AddTorrentURLWithOptions(ctx context.Context, url string, opts 
 	_ = e.metainfo.Store(*mi)
 
 	spec := torrent.TorrentSpecFromMetaInfo(mi)
-	e.mu.Lock()
+	e.mu.RLock()
 	if existing, ok := e.items[mi.HashInfoBytes()]; ok {
 		opts.DownloadDir = existing.downloadDir
 		seed := existing.seeding
 		opts.Seed = &seed
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	e.prepareSpec(spec, opts.DownloadDir)
 	t, _, err := e.client.AddTorrentSpec(spec)
 	if err != nil {
@@ -545,9 +744,12 @@ func (e *Engine) AddTorrentURLWithOptions(ctx context.Context, url string, opts 
 			existing.paused = false
 			existing.preview = opts.Preview
 			existing.downloadDir = opts.DownloadDir
+			existing.storageDir = opts.DownloadDir
 			existing.seeding = *opts.Seed
 			existing.noSeedApplied = false
+			existing.storageReady = false
 			existing.metadataSource = MetadataURL
+			existing.metadataCached = true
 			existing.metadataStart = time.Now()
 			existing.trackerCount = trackerCount(spec.Trackers)
 			e.startWhenReady(t, h)
@@ -561,10 +763,12 @@ func (e *Engine) AddTorrentURLWithOptions(ctx context.Context, url string, opts 
 		magnet:         magnet,
 		name:           name,
 		downloadDir:    opts.DownloadDir,
+		storageDir:     opts.DownloadDir,
 		seeding:        *opts.Seed,
 		excluded:       opts.Excluded,
 		preview:        opts.Preview,
 		metadataSource: MetadataURL,
+		metadataCached: true,
 		metadataStart:  time.Now(),
 		trackerCount:   trackerCount(spec.Trackers),
 	}
@@ -619,15 +823,15 @@ func (e *Engine) addMetaInfoForPreview(mi *metainfo.MetaInfo, opts AddOptions, s
 	magnet = mi.Magnet(&h, &info).String()
 	_ = e.metainfo.Store(*mi)
 
-	e.mu.Lock()
+	e.mu.RLock()
 	if existing, ok := e.items[h]; ok {
 		if existing.magnet != "" {
 			magnet = existing.magnet
 		}
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return h, name, magnet, false, nil
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
 	spec := torrent.TorrentSpecFromMetaInfo(mi)
 	e.prepareSpec(spec, opts.DownloadDir)
@@ -643,10 +847,12 @@ func (e *Engine) addMetaInfoForPreview(mi *metainfo.MetaInfo, opts AddOptions, s
 		magnet:         magnet,
 		name:           name,
 		downloadDir:    opts.DownloadDir,
+		storageDir:     opts.DownloadDir,
 		seeding:        *opts.Seed,
 		excluded:       opts.Excluded,
 		preview:        true,
 		metadataSource: source,
+		metadataCached: true,
 		metadataStart:  time.Now(),
 		trackerCount:   trackerCount(spec.Trackers),
 	}
@@ -684,10 +890,13 @@ func (e *Engine) fetchMetaInfo(ctx context.Context, url string) (*metainfo.MetaI
 	return metainfo.Load(bytes.NewReader(data))
 }
 
-// prepareSpec applies storage and strips the transports strict SOCKS5 mode
-// cannot carry. This runs for magnets and metainfo files alike.
+// prepareSpec applies reused storage, injects fallback trackers for sparse
+// non-private magnets, and strips transports strict SOCKS5 mode cannot carry.
 func (e *Engine) prepareSpec(spec *torrent.TorrentSpec, downloadDir string) {
 	spec.Storage = e.storageForDir(downloadDir)
+	if !spec.InfoHash.IsZero() && len(spec.InfoBytes) == 0 && len(spec.PeerAddrs) == 0 && trackerCount(spec.Trackers) < 5 {
+		spec.Trackers = mergeTrackerTiers(spec.Trackers, [][]string{provider.DefaultTrackers})
+	}
 	if !e.strictProxy {
 		return
 	}
@@ -748,25 +957,104 @@ func (e *Engine) startWhenReady(t *torrent.Torrent, h metainfo.Hash) {
 			return
 		}
 		mi := t.Metainfo()
-		_ = e.metainfo.Store(mi)
-		e.mu.Lock()
-		defer e.mu.Unlock()
+
+		e.mu.RLock()
 		it, ok := e.items[h]
+		shouldStore := ok && it.t == t && !it.metadataCached && it.metadataSource != MetadataCache
+		e.mu.RUnlock()
 		if !ok {
-			return // dropped
+			return
+		}
+		if shouldStore {
+			_ = e.metainfo.Store(mi)
+		}
+
+		e.mu.Lock()
+		it, ok = e.items[h]
+		if !ok || it.t != t {
+			e.mu.Unlock()
+			return // dropped or rebound
+		}
+		if shouldStore {
+			it.metadataCached = true
 		}
 		// Metadata can carry a fuller announce-list than the magnet did; keep
 		// the discovery feedback line honest.
 		if n := trackerCount(mi.UpvertedAnnounceList()); n > it.trackerCount {
 			it.trackerCount = n
 		}
-		if it.preview {
-			return // waiting on StartDownload
-		}
 		it.name = displayName(it)
 		it.dataPath = torrentDataPath(it)
-		e.applyExclusions(t, it, it.excluded)
+		isPreview := it.preview
+		needsRebind := !isPreview && it.downloadDir != it.storageDir
+		if !isPreview && !needsRebind {
+			e.applyExclusions(t, it, it.excluded)
+		}
+		e.mu.Unlock()
+
+		e.notifyMetaReady(h)
+
+		if needsRebind {
+			e.rebindAndStart(h, it)
+		}
 	}()
+}
+
+// rebindAndStart moves a torrent whose downloadDir was changed during preview
+// onto the target directory's storage right as downloading begins, preserving
+// its metainfo and already-discovered swarm peers.
+func (e *Engine) rebindAndStart(h metainfo.Hash, it *item) {
+	e.mu.Lock()
+	current, ok := e.items[h]
+	if !ok || current != it || it.t == nil || it.t.Info() == nil || it.paused || it.preview || e.closing {
+		e.mu.Unlock()
+		return
+	}
+	if it.downloadDir == it.storageDir {
+		e.applyExclusions(it.t, it, it.excluded)
+		e.mu.Unlock()
+		return
+	}
+	oldT := it.t
+	targetDir := it.downloadDir
+	magnet := it.magnet
+	mi := oldT.Metainfo()
+	if !oldT.Info().HasV2() {
+		mi.PieceLayers = nil
+	}
+	knownPeers := oldT.KnownSwarm()
+	e.mu.Unlock()
+
+	oldT.Drop()
+
+	spec := torrent.TorrentSpecFromMetaInfo(&mi)
+	if magSpec, err := torrent.TorrentSpecFromMagnetUri(magnet); err == nil {
+		mergeSpecHints(spec, magSpec)
+	}
+	e.prepareSpec(spec, targetDir)
+	newT, _, err := e.client.AddTorrentSpec(spec)
+	if err != nil {
+		return
+	}
+	if len(knownPeers) > 0 {
+		newT.AddPeers(knownPeers)
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if current, exists := e.items[h]; !exists || current != it || it.paused {
+		e.mu.Unlock()
+		newT.Drop()
+		e.mu.Lock()
+		return
+	}
+	it.t = newT
+	it.storageDir = targetDir
+	it.noSeedApplied = false
+	it.storageReady = false
+	it.name = displayName(it)
+	it.dataPath = torrentDataPath(it)
+	e.applyExclusions(newT, it, it.excluded)
 }
 
 func mergeSpecHints(dst, src *torrent.TorrentSpec) {
@@ -822,8 +1110,8 @@ func trackerCount(tiers [][]string) int {
 	return total
 }
 
-// applyExclusions sets per-file priorities; an empty list downloads
-// everything. It records the selected-bytes total. Caller must hold e.mu.
+// applyExclusions sets piece priorities using coalesced contiguous runs of
+// DownloadPieces/CancelPieces; an empty list downloads everything. Caller holds e.mu.
 func (e *Engine) applyExclusions(t *torrent.Torrent, it *item, excluded []int) {
 	if len(excluded) == 0 {
 		t.DownloadAll()
@@ -834,22 +1122,39 @@ func (e *Engine) applyExclusions(t *torrent.Torrent, it *item, excluded []int) {
 	for _, i := range excluded {
 		ex[i] = true
 	}
+	numPieces := t.NumPieces()
+	want := make([]bool, numPieces)
 	var selected int64
 	for i, f := range t.Files() {
 		if ex[i] {
-			f.SetPriority(torrent.PiecePriorityNone)
-		} else {
-			f.Download()
-			selected += f.Length()
+			continue
 		}
+		selected += f.Length()
+		begin, end := f.BeginPieceIndex(), f.EndPieceIndex()
+		for p := begin; p < end && p < numPieces; p++ {
+			want[p] = true
+		}
+	}
+	for i := 0; i < numPieces; {
+		w := want[i]
+		j := i + 1
+		for j < numPieces && want[j] == w {
+			j++
+		}
+		if w {
+			t.DownloadPieces(i, j)
+		} else {
+			t.CancelPieces(i, j)
+		}
+		i = j
 	}
 	it.selectedBytes = selected
 }
 
 // Files lists a torrent's files, or (nil, false) if metadata isn't ready yet.
 func (e *Engine) Files(h metainfo.Hash) ([]FileInfo, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	it, ok := e.items[h]
 	if !ok || it.t == nil || it.t.Info() == nil {
 		return nil, false
@@ -863,23 +1168,28 @@ func (e *Engine) Files(h metainfo.Hash) ([]FileInfo, bool) {
 }
 
 // StartDownload flips a previewing torrent to downloading, excluding the
-// given file indices.
+// given file indices. If the preview folder was changed via SetPreviewDownloadDir,
+// storage is rebound once here before downloading begins.
 func (e *Engine) StartDownload(h metainfo.Hash, excluded []int) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	it, ok := e.items[h]
 	if !ok || it.t == nil {
+		e.mu.Unlock()
 		return
 	}
 	it.preview = false
 	it.excluded = excluded
 	it.name = displayName(it)
 	it.dataPath = torrentDataPath(it)
-	// A bare infohash may be approved before any peer has supplied metadata.
-	// anacrolix's file selection methods require Info to exist, so leave the
-	// already-running startWhenReady callback to apply the selection later.
-	if it.t.Info() != nil {
+	hasInfo := it.t.Info() != nil
+	needsRebind := hasInfo && it.downloadDir != it.storageDir
+	if hasInfo && !needsRebind {
 		e.applyExclusions(it.t, it, excluded)
+	}
+	e.mu.Unlock()
+
+	if needsRebind {
+		e.rebindAndStart(h, it)
 	}
 }
 
@@ -900,22 +1210,28 @@ func (e *Engine) Pause(h metainfo.Hash) error {
 		}
 		return nil
 	}
-	defer e.mu.Unlock()
 	it, ok := e.items[h]
 	if !ok || it.paused || it.t == nil {
+		e.mu.Unlock()
 		return nil
 	}
 	if it.verifying {
+		e.mu.Unlock()
 		return ErrVerificationInProgress
 	}
 	it.name = displayName(it)
 	it.dataPath = torrentDataPath(it)
 	it.length = torrentLength(it.t)
 	it.done = it.t.BytesCompleted()
-	it.t.Drop()
+	t := it.t
 	it.t = nil
 	it.paused = true
+	it.storageReady = false
 	it.samples = ring{}
+	it.uploadSamples = ring{}
+	e.mu.Unlock()
+
+	t.Drop()
 	return nil
 }
 
@@ -1015,19 +1331,21 @@ func (e *Engine) Remove(h metainfo.Hash, deleteData bool) error {
 			return fmt.Errorf("delete data refused: unknown or unsafe path")
 		}
 	}
-	if it.t != nil {
-		it.t.Drop()
-	}
+	t := it.t
 	delete(e.items, h)
 	e.mu.Unlock()
 
+	if t != nil {
+		t.Drop()
+	}
 	if dataPath != "" {
 		return os.RemoveAll(dataPath)
 	}
 	return nil
 }
 
-// Verify re-hashes a completed download. Torrent hash failures are marked
+// Verify re-hashes a completed download using a single piece-state subscription
+// and a concurrent sliding window of pieces. Torrent hash failures are marked
 // incomplete by anacrolix and are made downloadable again before this method
 // returns. Direct checksum mismatches are quarantined and left paused for an
 // explicit retry. Bad data is reported in VerifyResult rather than as an error.
@@ -1085,6 +1403,7 @@ func (e *Engine) Verify(ctx context.Context, h metainfo.Hash) (result VerifyResu
 					t.Piece(index).SetPriority(torrent.PiecePriorityNow)
 				}
 				it.noSeedApplied = false
+				it.storageReady = false
 			}
 		}
 		e.mu.Unlock()
@@ -1102,15 +1421,15 @@ func (e *Engine) Verify(ctx context.Context, h metainfo.Hash) (result VerifyResu
 		return result, errors.New("torrent metadata unavailable")
 	}
 
-	e.mu.Lock()
+	e.mu.RLock()
 	if current, exists := e.items[h]; !exists || current != it || it.t != t {
-		e.mu.Unlock()
+		e.mu.RUnlock()
 		return result, errors.New("download changed during verification")
 	}
 	length := effectiveLength(it)
 	done := t.BytesCompleted()
 	excluded := append([]int(nil), it.excluded...)
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	if length <= 0 || done < length {
 		return result, ErrVerificationIncomplete
 	}
@@ -1143,52 +1462,63 @@ func (e *Engine) Verify(ctx context.Context, h metainfo.Hash) (result VerifyResu
 		return result, ErrVerificationIncomplete
 	}
 
-	for _, index := range pieces {
-		state, err := verifyTorrentPiece(verifyCtx, t, index)
-		if err != nil {
-			return result, fmt.Errorf("verify piece %d: %w", index, err)
-		}
-		result.CheckedPieces++
-		if !state.Complete {
-			result.BadPieces++
-			result.NeedsRepair = true
-			badPieceIndexes = append(badPieceIndexes, index)
-		}
+	checked, bad, err := verifyTorrentPieces(verifyCtx, t, pieces)
+	result.CheckedPieces = checked
+	result.BadPieces = len(bad)
+	if len(bad) > 0 {
+		result.NeedsRepair = true
+		badPieceIndexes = bad
+	}
+	if err != nil {
+		return result, err
 	}
 
-	e.mu.Lock()
+	e.mu.RLock()
 	if current, exists := e.items[h]; exists && current == it && it.t == t {
 		length = effectiveLength(it)
 		done = t.BytesCompleted()
 	}
-	e.mu.Unlock()
+	e.mu.RUnlock()
 	if length > 0 && done < length {
 		result.NeedsRepair = true
 	}
 	return result, nil
 }
 
-func verifyTorrentPiece(ctx context.Context, t *torrent.Torrent, index int) (torrent.PieceState, error) {
+// verifyTorrentPieces verifies pieces using a single SubscribePieceStateChanges
+// subscription (avoiding per-piece subscription churn while preventing anacrolix's
+// upstream MarkComplete/MarkNotComplete part-file promotion race when multiple
+// pieces of the same file are verified concurrently).
+func verifyTorrentPieces(ctx context.Context, t *torrent.Torrent, pieces []int) (checked int, bad []int, err error) {
 	sub := t.SubscribePieceStateChanges()
 	defer sub.Close()
-	if err := t.Piece(index).VerifyDataContext(ctx); err != nil {
-		return torrent.PieceState{}, err
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return torrent.PieceState{}, ctx.Err()
-		case <-t.Closed():
-			return torrent.PieceState{}, errors.New("torrent closed")
-		case change, ok := <-sub.Values:
-			if !ok {
-				return torrent.PieceState{}, errors.New("piece-state subscription closed")
-			}
-			if change.Index == index && !change.Hashing && !change.QueuedForHash && !change.Marking {
-				return change.PieceState, nil
+
+	for _, idx := range pieces {
+		if err := t.Piece(idx).VerifyDataContext(ctx); err != nil {
+			return checked, bad, fmt.Errorf("verify piece %d: %w", idx, err)
+		}
+		st := t.PieceState(idx)
+		for st.Hashing || st.QueuedForHash || st.Marking {
+			select {
+			case <-ctx.Done():
+				return checked, bad, ctx.Err()
+			case <-t.Closed():
+				return checked, bad, errors.New("torrent closed")
+			case change, ok := <-sub.Values:
+				if !ok {
+					return checked, bad, errors.New("piece-state subscription closed")
+				}
+				if change.Index == idx {
+					st = change.PieceState
+				}
 			}
 		}
+		checked++
+		if !st.Complete {
+			bad = append(bad, idx)
+		}
 	}
+	return checked, bad, nil
 }
 
 func (e *Engine) maxTorrentConnections() int {
@@ -1239,8 +1569,8 @@ func safePathWithin(dir, path string) bool {
 // Magnet returns the resume key for a tracked download: the magnet URI for a
 // torrent, or the https URL for a direct download.
 func (e *Engine) Magnet(h metainfo.Hash) string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	if it, ok := e.items[h]; ok {
 		return it.magnet
 	}
@@ -1248,6 +1578,40 @@ func (e *Engine) Magnet(h metainfo.Hash) string {
 		return d.url
 	}
 	return ""
+}
+
+// Counts returns lightweight active (downloading/fetching/verifying) and
+// seeding transfer counts without calling Torrent.Stats() or PieceStateRuns().
+func (e *Engine) Counts() (active, seeding int) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, it := range e.items {
+		if it.paused || it.t == nil || it.preview {
+			continue
+		}
+		if it.verifying {
+			active++
+			continue
+		}
+		if it.t.Info() == nil {
+			active++
+			continue
+		}
+		complete := (len(it.excluded) == 0 && it.t.Complete().Bool()) || it.storageReady
+		if complete {
+			if it.seeding {
+				seeding++
+			}
+		} else {
+			active++
+		}
+	}
+	for _, d := range e.direct {
+		if d.state == StateDownloading || d.state == StateVerifying {
+			active++
+		}
+	}
+	return active, seeding
 }
 
 // Snapshots samples progress for every tracked torrent. Call it on a tick;
@@ -1280,8 +1644,8 @@ func (e *Engine) Snapshot(h metainfo.Hash) (Snapshot, bool) {
 }
 
 func (e *Engine) MetadataDiscovery(h metainfo.Hash) (MetadataStatus, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	it, ok := e.items[h]
 	if !ok || it.t == nil {
 		return MetadataStatus{}, false
@@ -1334,8 +1698,10 @@ func (e *Engine) snapshot(h metainfo.Hash, it *item, now time.Time) Snapshot {
 		s.Metadata.Waiting = now.Sub(it.metadataStart)
 	}
 
-	it.samples.push(sample{at: now, bytes: s.BytesCompleted})
+	it.samples.pushRateLimited(sample{at: now, bytes: stats.BytesReadUsefulData.Int64()})
+	it.uploadSamples.pushRateLimited(sample{at: now, bytes: stats.BytesWrittenData.Int64()})
 	s.SpeedBps = it.samples.speedBps()
+	s.UploadSpeedBps = it.uploadSamples.speedBps()
 	if it.verifying {
 		s.State = StateVerifying
 		s.Note = "checking completed pieces"
@@ -1348,7 +1714,7 @@ func (e *Engine) snapshot(h metainfo.Hash, it *item, now time.Time) Snapshot {
 		s.Note = s.Metadata.Summary()
 	case it.preview:
 		s.State = StatePreviewing
-	case s.Length > 0 && s.BytesCompleted >= s.Length && torrentStorageReady(t):
+	case s.Length > 0 && s.BytesCompleted >= s.Length && itemStorageReady(it, t):
 		if it.seeding {
 			s.State = StateSeeding
 		} else {
@@ -1364,6 +1730,7 @@ func (e *Engine) snapshot(h metainfo.Hash, it *item, now time.Time) Snapshot {
 			}
 		}
 	default:
+		it.storageReady = false
 		s.State = StateDownloading
 		if s.SpeedBps > 0 {
 			remaining := float64(s.Length - s.BytesCompleted)
@@ -1371,6 +1738,24 @@ func (e *Engine) snapshot(h metainfo.Hash, it *item, now time.Time) Snapshot {
 		}
 	}
 	return s
+}
+
+// itemStorageReady avoids calling t.PieceStateRuns() at 2Hz forever. For full
+// downloads it uses the O(1) atomic t.Complete().Bool(); once marking settles
+// on the completion transition it caches storageReady=true until reset.
+func itemStorageReady(it *item, t *torrent.Torrent) bool {
+	if len(it.excluded) == 0 && !t.Complete().Bool() {
+		it.storageReady = false
+		return false
+	}
+	if it.storageReady {
+		return true
+	}
+	if !torrentStorageReady(t) {
+		return false
+	}
+	it.storageReady = true
+	return true
 }
 
 func torrentStorageReady(t *torrent.Torrent) bool {
@@ -1386,10 +1771,12 @@ func torrentStorageReady(t *torrent.Torrent) bool {
 // cfg.ListenPort whenever that is 0 (pick any free port).
 func (e *Engine) ListenPort() int { return e.client.LocalPort() }
 
-// Close shuts the client down gracefully, flushing piece completion and
-// stopping direct downloads (their .part files resume on next start).
+// Close shuts the client down gracefully, persisting DHT nodes, flushing piece
+// completion bitsets, and stopping direct downloads (their .part files resume
+// on next start).
 func (e *Engine) Close() {
 	e.mu.Lock()
+	alreadyClosing := e.closing
 	e.closing = true
 	for _, d := range e.direct {
 		if d.cancel != nil {
@@ -1406,8 +1793,17 @@ func (e *Engine) Close() {
 		}
 	}
 	e.mu.Unlock()
+
+	if !alreadyClosing && e.closeCh != nil {
+		close(e.closeCh)
+	}
 	e.dwg.Wait()
 	e.vwg.Wait()
+	e.dhtWG.Wait()
+
+	if !e.strictProxy {
+		saveDHTState(e.cfg.PieceCompletionDir(), e.client, e.dhtNodeID, e.hasDHTNodeID)
+	}
 
 	e.client.Close()
 	<-e.client.Closed()

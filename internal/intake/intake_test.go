@@ -15,6 +15,7 @@ func TestDetectCommonInputs(t *testing.T) {
 		{"magnet:?xt=urn:btih:ABCDEF&dn=My+File", Magnet},
 		{"0123456789abcdef0123456789abcdef01234567", InfoHash},
 		{"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", InfoHash},
+		{"caf1e1c30e81cb361b9ee167c4aa64228a7fa4fa9f6105232b28ad099f3a302e", InfoHash},
 		{"https://example.test/path/My%20File.torrent?download=1", TorrentURL},
 	}
 	for _, tc := range cases {
@@ -22,6 +23,10 @@ func TestDetectCommonInputs(t *testing.T) {
 		if err != nil || !ok || got.Kind != tc.kind {
 			t.Errorf("DetectCLI(%q) = %+v, %v, %v; want kind %v", tc.raw, got, ok, err, tc.kind)
 		}
+	}
+	v2, ok, err := DetectCLI("CAF1E1C30E81CB361B9EE167C4AA64228A7FA4FA9F6105232B28AD099F3A302E")
+	if err != nil || !ok || v2.Kind != InfoHash || !strings.HasPrefix(v2.Value, "magnet:?xt=urn:btmh:1220caf1e1c30e81cb361b9ee167c4aa64228a7fa4fa9f6105232b28ad099f3a302e") {
+		t.Fatalf("DetectCLI(v2) = %+v, %v, %v", v2, ok, err)
 	}
 }
 
