@@ -24,6 +24,7 @@ type previewModel struct {
 	name             string
 	from             screen
 	owned            bool
+	editing          bool // editing files on an already-active torrent
 	files            []engine.FileInfo
 	filesByIndex     map[int]engine.FileInfo
 	tree             *fileNode
@@ -108,11 +109,6 @@ func (p *previewModel) rebuildRows() {
 func (p *previewModel) selectedBytes() int64 {
 	p.ensureStats()
 	return p.selectedSize
-}
-
-func (p *previewModel) totalBytes() int64 {
-	p.ensureStats()
-	return p.totalSize
 }
 
 func (p *previewModel) ensureStats() {
@@ -268,6 +264,10 @@ func junkFiles(files []engine.FileInfo) map[int]bool {
 	}
 	skip := map[int]bool{}
 	for _, f := range files {
+		if isMalwareLure(f.Path) {
+			skip[f.Index] = true
+			continue
+		}
 		if total > 0 && f.Length*20 > total {
 			continue // too big a share of the payload to be an extra
 		}
@@ -279,6 +279,23 @@ func junkFiles(files []engine.FileInfo) map[int]bool {
 		return map[int]bool{} // the "extras" are the whole torrent; leave it alone
 	}
 	return skip
+}
+
+// isMalwareLure identifies high-risk script/shortcut lures and double-extension
+// executables disguised as media files (e.g. "Movie.2025.mp4.exe", "Play.lnk").
+func isMalwareLure(name string) bool {
+	lower := strings.ToLower(pathBase(name))
+	ext := pathExt(lower)
+	if alwaysLureExt[ext] {
+		return true
+	}
+	return dangerExt[ext] && hasMediaDisguise(lower)
+}
+
+var alwaysLureExt = map[string]bool{
+	".lnk": true, ".scr": true, ".pif": true, ".hta": true,
+	".vbs": true, ".vbe": true, ".jse": true, ".wsf": true,
+	".reg": true, ".cpl": true,
 }
 
 // junkExt are formats that only ever describe a release, never contain it.
@@ -429,6 +446,26 @@ func magnetHashPrefix(magnet string) string {
 func (a *App) startPreviewDownload() tea.Cmd {
 	p := &a.preview
 	p.stopMetaWatch()
+	if p.editing {
+		excluded := p.excludedSlice()
+		if err := a.eng.UpdateFileSelection(p.hash, excluded); err != nil {
+			a.screen = screenDownloads
+			return a.showError(err.Error())
+		}
+		if existing := a.findDownloadEntry(p.magnet); existing != nil {
+			entry := *existing
+			entry.Excluded = excluded
+			if snap, ok := a.eng.Snapshot(p.hash); ok && snap.State != engine.StateDone && snap.State != engine.StateSeeding {
+				entry.Done = false
+				entry.CompletedAt = nil
+			}
+			a.st.Upsert(entry)
+		}
+		a.downloads.snaps = a.eng.Snapshots()
+		a.refreshDownloadItems()
+		a.screen = screenDownloads
+		return tea.Batch(a.saveState(), a.ensureTick(), a.showToast("updated file selection", toastOK, toastQuick))
+	}
 	if !p.owned {
 		a.screen = screenDownloads
 		return a.showToast("already in downloads", toastOK, toastQuick)
@@ -670,9 +707,10 @@ func riskFor(name string) string {
 
 var dangerExt = map[string]bool{
 	".exe": true, ".bat": true, ".cmd": true, ".scr": true, ".msi": true,
-	".vbs": true, ".ps1": true, ".js": true, ".jse": true, ".wsf": true,
-	".jar": true, ".apk": true, ".lnk": true, ".dmg": true, ".pkg": true,
-	".sh": true,
+	".vbs": true, ".vbe": true, ".ps1": true, ".js": true, ".jse": true,
+	".wsf": true, ".jar": true, ".apk": true, ".lnk": true, ".dmg": true,
+	".pkg": true, ".sh": true, ".hta": true, ".pif": true, ".reg": true,
+	".cpl": true, ".com": true,
 }
 
 var mediaExt = map[string]bool{

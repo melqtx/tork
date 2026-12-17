@@ -35,11 +35,6 @@ func (p pickPreferences) allows(row scoredRow) bool {
 	return (p.resolutions == 0 || p.resolutions&(1<<uint(row.tags.Resolution)) != 0) && (pickSizes[p.size] == 0 || row.res.SizeBytes > 0 && row.res.SizeBytes <= pickSizes[p.size])
 }
 
-// All views use the same comparator, including explicit seed/size sorts.
-func (r *resultsModel) pickBetter(i, j int) bool {
-	return r.betterThan(r.rows[i], r.rows[j])
-}
-
 // Resolution groups help video searches, but hide useful games, software and
 // books behind "Other". Use one ranked list when most results lack resolution.
 func (r *resultsModel) resolutionPicks() bool {
@@ -170,12 +165,15 @@ func (a *App) updatePickKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		r.pickWin.end(len(r.picks), a.pickRows())
 		r.movePick(0, a.pickRows())
 		return a, a.maybeScheduleHoverPrefetch()
-	case "enter", "D", "Y":
-		if r.pickWin.cursor >= len(r.picks) {
+	case "enter", "D", "Y", "w", "P":
+		if r.pickWin.cursor < 0 || r.pickWin.cursor >= len(r.picks) {
 			return a, nil
 		}
 		it := r.picks[r.pickWin.cursor]
 		if it.row == -2 {
+			if msg.String() != "enter" {
+				return a, nil
+			}
 			if r.pickExpanded == nil {
 				r.pickExpanded = map[rank.Resolution]bool{}
 			}
@@ -190,6 +188,8 @@ func (a *App) updatePickKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return a, a.downloadResultDirect(res)
 			case "Y":
 				return a, a.yankResult(res)
+			case "w", "P":
+				return a, a.playResult(res)
 			}
 			return a, a.downloadResult(res)
 		}

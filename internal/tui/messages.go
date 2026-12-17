@@ -38,6 +38,7 @@ type magnetResolvedMsg struct {
 	magnet    string
 	preview   bool // route to the preview screen instead of downloading directly
 	yank      bool // copy the magnet to the clipboard instead of acting on it
+	play      bool // start streaming in a local video player
 	err       error
 }
 

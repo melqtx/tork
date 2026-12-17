@@ -71,14 +71,14 @@ func (a *App) screenKeys() []keyHint {
 			} else if a.results.navFocused || a.results.editSearch {
 				tabLabel = "results"
 			}
-			return []keyHint{onStrip("enter", "preview"), onStrip("/", "search"), onStrip("tab", tabLabel), inCard("shift+tab", tabLabel), onStrip("f", "filter"), inCard("c / ←", "categories"), inCard("o", "sort: relevance / seeders / size"), inCard("z", "hide zero seeders"), inCard("r", "reset filters"), inCard("ctrl+f", "resolution and size filters"), inCard("s", "source status"), inCard("D", "download now"), inCard("Y", "copy magnet"), onStrip("esc", "home"), inCard("pgup/pgdn", "page"), inCard("g/G", "top / bottom")}
+			return []keyHint{onStrip("enter", "preview"), onStrip("/", "search"), onStrip("tab", tabLabel), inCard("shift+tab", tabLabel), onStrip("f", "filter"), inCard("c / ←", "categories"), inCard("o", "sort: relevance / seeders / size"), inCard("z", "hide zero seeders"), inCard("r", "reset filters"), inCard("ctrl+f", "resolution and size filters"), inCard("s", "source status"), inCard("P / w", "play while downloading"), inCard("D", "download now"), inCard("Y", "copy magnet"), onStrip("esc", "home"), inCard("pgup/pgdn", "page"), inCard("g/G", "top / bottom")}
 		}
 
 		if a.results.sourcePanel {
 			return []keyHint{onStrip("↑↓", "choose source"), onStrip("t", "retry source"), onStrip("s / esc", "back to results"), inCard("tab / shift+tab", "downloads"), inCard("pgup/pgdn", "page"), inCard("g/G", "top / bottom")}
 		}
 		if a.results.curated {
-			return []keyHint{onStrip("enter", a.resultEnterLabel()), onStrip("/", "filters"), onStrip("tab", "downloads"), inCard("shift+tab", "downloads"), onStrip("esc", "back"), inCard("↑↓", "choose a release"), inCard("s", "source status for this search"), inCard("v", "full list / top picks"), inCard("f", "advanced text filter"), inCard("D", "download now, skipping the preview"), inCard("Y", "copy magnet")}
+			return []keyHint{onStrip("enter", a.resultEnterLabel()), onStrip("/", "filters"), onStrip("tab", "downloads"), inCard("shift+tab", "downloads"), onStrip("esc", "back"), inCard("↑↓", "choose a release"), inCard("s", "source status for this search"), inCard("v", "full list / top picks"), inCard("f", "advanced text filter"), inCard("P / w", "play while downloading"), inCard("D", "download now, skipping the preview"), inCard("Y", "copy magnet")}
 		}
 		if a.results.grouped {
 			return []keyHint{
@@ -91,6 +91,7 @@ func (a *App) screenKeys() []keyHint {
 				inCard("v", "top picks"),
 				onStrip("esc", "back"),
 				inCard("space", "fold this group"),
+				inCard("P / w", "play while downloading"),
 				inCard("D", "download now, skipping the preview"),
 				inCard("Y", "copy magnet"),
 				inCard("o", "sort: "+a.results.sort.String()),
@@ -110,6 +111,7 @@ func (a *App) screenKeys() []keyHint {
 			inCard("V", "release groups"),
 			inCard("f", "advanced text filter"),
 			onStrip("esc", "back"),
+			inCard("P / w", "play while downloading"),
 			inCard("D", "download now, skipping the preview"),
 			inCard("Y", "copy magnet"),
 			inCard("g/G", "top / bottom"),
@@ -185,6 +187,9 @@ func (a *App) screenKeys() []keyHint {
 			inCard("r", "relink to existing files"),
 			inCard("y", "copy full path"),
 			inCard("Y", "copy magnet"),
+			inCard("w", "play while downloading"),
+			inCard("e", "edit selected files"),
+			inCard("L", "live speed limits"),
 			inCard("d", "delete the data too"),
 			inCard("g/G", "top / bottom"),
 		}

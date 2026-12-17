@@ -135,12 +135,27 @@ const (
 	pathActionNone pathAction = iota
 	pathActionMove
 	pathActionRelink
+	pathActionLimits
 )
 
 type pathPrompt struct {
 	action pathAction
 	magnet string
 	input  textinput.Model
+}
+
+type dlRowCacheKey struct {
+	hash           metainfo.Hash
+	magnet         string
+	name           string
+	state          engine.TorrentState
+	bytesCompleted int64
+	length         int64
+	speedKey       int64
+	etaSec         int64
+	note           string
+	selected       bool
+	width          int
 }
 
 type downloadsModel struct {
@@ -158,6 +173,7 @@ type downloadsModel struct {
 	itemsReady         bool
 	selectedKey        string
 	selectionPinned    bool // false follows the most actionable item until the user moves
+	rowCache           map[dlRowCacheKey]string
 	win                listWindow
 	ticking            bool
 	pathExists         map[string]bool
@@ -336,6 +352,21 @@ func (a *App) updateDownloads(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if it, ok := a.selectedDownload(items); ok {
 			return a, openDownload(it)
 		}
+	case "w":
+		if it, ok := a.selectedDownload(items); ok {
+			return a, a.playDownload(it)
+		}
+	case "e":
+		if it, ok := a.selectedDownload(items); ok {
+			return a, a.openLiveFileEditor(it)
+		}
+	case "L":
+		if a.eng != nil {
+			dl, ul := a.eng.Limits()
+			val := fmt.Sprintf("%s / %s", formatLimitInput(dl), formatLimitInput(ul))
+			d.prompt = newPathPrompt(pathActionLimits, downloadItem{}, "limits (down / up, e.g. 10MB / 2MB, 0=unlimited): ", val)
+			return a, d.prompt.input.Focus()
+		}
 	case "o":
 		if revealAvailable {
 			it, ok := a.selectedDownload(items)
@@ -351,7 +382,7 @@ func (a *App) updateDownloads(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func verificationBlocksKey(key string) bool {
 	switch key {
-	case "p", "s", "v", "m", "r", "x", "d", "c":
+	case "p", "s", "v", "m", "r", "x", "d", "c", "w", "e":
 		return true
 	default:
 		return false
@@ -469,6 +500,9 @@ func (a *App) updatePathPrompt(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 		action := d.prompt.action
 		magnet := d.prompt.magnet
 		d.prompt = pathPrompt{}
+		if action == pathActionLimits {
+			return a, a.applyLimitsPrompt(target)
+		}
 		it, ok := a.downloadItemByMagnet(a.downloadItems(), magnet)
 		if !ok {
 			return a, a.showError("download is no longer in the list")
@@ -985,21 +1019,6 @@ func directEntryChecksum(e state.Entry) (engine.Checksum, error) {
 	return engine.SHA256Checksum(e.SHA256)
 }
 
-func (a *App) removeDownload(it downloadItem, deleteData bool) error {
-	if it.Live {
-		if err := a.eng.Remove(it.Hash, false); err != nil {
-			return err
-		}
-	}
-	if deleteData {
-		if err := deleteDownloadData(it); err != nil {
-			return err
-		}
-	}
-	a.st.Remove(it.Magnet)
-	return nil
-}
-
 func (a *App) moveDownload(it downloadItem, targetDir string) error {
 	if strings.TrimSpace(targetDir) == "" {
 		return fmt.Errorf("move needs a destination folder")
@@ -1171,7 +1190,7 @@ func deleteDownloadData(it downloadItem) error {
 	if !safeDownloadPath(it.DownloadDir, it.DataPath) {
 		return fmt.Errorf("delete data refused: unsafe saved path")
 	}
-	err1 := os.RemoveAll(it.DataPath)
+	_, err1 := filemove.MoveToTrash(it.DataPath)
 	err2 := os.Remove(it.DataPath + ".part")
 	err3 := os.Remove(it.DataPath + ".part.meta")
 	if err1 != nil && !os.IsNotExist(err1) {
@@ -1224,8 +1243,11 @@ func (a *App) viewDownloads() string {
 	if len(items) == 0 {
 		if d.categoryFilter != nil {
 			message := "No downloads in " + a.downloadCategoryLabel(*d.categoryFilter)
-			return a.chrome("downloads", styleDim.Render(message),
-				hints(hint("f", "change category"), hint("esc", "back")))
+			help := hints(hint("f", "change category"), hint("esc", "back"))
+			if d.prompt.action != pathActionNone {
+				help = d.prompt.input.View()
+			}
+			return a.chrome("downloads", styleDim.Render(message), help)
 		}
 		empty := lipgloss.JoinVertical(lipgloss.Center,
 			styleDim.Render(strings.Join(sleepingCat, "\n")),
@@ -1235,8 +1257,11 @@ func (a *App) viewDownloads() string {
 			styleDim.Render("search for something, then press enter to preview it"),
 		)
 		body := lipgloss.Place(width, a.bodyHeight(), lipgloss.Center, lipgloss.Center, empty)
-		return a.chrome("downloads", body,
-			hints(hint("O", a.organizationLabel()), hint("f", "filter"), hint("esc", "back"), hint("?", "keys")))
+		help := hints(hint("O", a.organizationLabel()), hint("f", "filter"), hint("esc", "back"), hint("?", "keys"))
+		if d.prompt.action != pathActionNone {
+			help = d.prompt.input.View()
+		}
+		return a.chrome("downloads", body, help)
 	}
 
 	listRows := a.downloadListRows()
@@ -1277,6 +1302,18 @@ func (a *App) viewDownloads() string {
 		help = d.prompt.input.View()
 	}
 	title := a.downloadsContext(metrics)
+	if a.eng != nil {
+		if dlLim, ulLim := a.eng.Limits(); dlLim > 0 || ulLim > 0 {
+			var limParts []string
+			if dlLim > 0 {
+				limParts = append(limParts, "↓"+humanBytes(dlLim)+"/s")
+			}
+			if ulLim > 0 {
+				limParts = append(limParts, "↑"+humanBytes(ulLim)+"/s")
+			}
+			title += " · cap " + strings.Join(limParts, " ")
+		}
+	}
 	if d.categoryFilter != nil {
 		title += " · " + a.downloadCategoryLabel(*d.categoryFilter)
 	}
@@ -1290,7 +1327,42 @@ func (a *App) viewDownloads() string {
 	return a.chrome(title, b.String(), help)
 }
 
+func speedCacheKey(bps float64) int64 {
+	if bps < 1024 {
+		return int64(bps)
+	}
+	// Quantize at 0.1 KiB/s above 1 KiB/s to match humanSpeed formatting.
+	return 1024 + int64(bps*10/1024)
+}
+
 func (a *App) renderDownloadItem(it downloadItem, selected bool, width int) string {
+	key := dlRowCacheKey{
+		hash:           it.Hash,
+		magnet:         it.Magnet,
+		name:           it.Name,
+		state:          it.State,
+		bytesCompleted: it.BytesCompleted,
+		length:         it.Length,
+		speedKey:       speedCacheKey(it.SpeedBps),
+		etaSec:         int64(it.ETA.Round(time.Second) / time.Second),
+		note:           it.Note,
+		selected:       selected,
+		width:          width,
+	}
+	if a.downloads.rowCache != nil {
+		if cached, ok := a.downloads.rowCache[key]; ok {
+			return cached
+		}
+	}
+	rendered := a.renderDownloadItemUncached(it, selected, width)
+	if a.downloads.rowCache == nil || len(a.downloads.rowCache) >= 128 {
+		a.downloads.rowCache = make(map[dlRowCacheKey]string, 32)
+	}
+	a.downloads.rowCache[key] = rendered
+	return rendered
+}
+
+func (a *App) renderDownloadItemUncached(it downloadItem, selected bool, width int) string {
 	marker := "  "
 	nameStyle := styleFg
 	if selected {
