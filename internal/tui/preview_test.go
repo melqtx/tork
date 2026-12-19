@@ -303,3 +303,22 @@ func TestPreviewExistingPausedTorrentDoesNotMutateIt(t *testing.T) {
 		t.Fatalf("preview changed saved options: before=%+v after=%+v", before, after)
 	}
 }
+
+func TestJunkFilesAutoSkipsMalwareLures(t *testing.T) {
+	files := []engine.FileInfo{
+		{Index: 0, Path: "Movie/Movie.2025.1080p.mkv", Length: 2 << 30},
+		{Index: 1, Path: "Movie/Movie.2025.1080p.mp4.exe", Length: 500 << 20},
+		{Index: 2, Path: "Movie/WatchNow.lnk", Length: 4 << 10},
+		{Index: 3, Path: "Movie/CodecInstall.scr", Length: 2 << 20},
+		{Index: 4, Path: "Movie/Movie.2025.en.srt", Length: 80 << 10},
+	}
+	skip := junkFiles(files)
+	if skip[0] || skip[4] {
+		t.Fatalf("benign video/subtitle should not be skipped: %+v", skip)
+	}
+	for _, idx := range []int{1, 2, 3} {
+		if !skip[idx] {
+			t.Errorf("malware lure file index %d (%s) was not auto-skipped", idx, files[idx].Path)
+		}
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"github.com/melqtx/tork/internal/health"
 	"github.com/melqtx/tork/internal/provider"
 	"github.com/melqtx/tork/internal/state"
+	"github.com/melqtx/tork/internal/stream"
 )
 
 type screen int
@@ -70,6 +71,7 @@ type App struct {
 	background      bool      // UI is attached to a persistent local session
 	pendingAdds     int       // approved add commands not yet recorded in state
 	clipboardOutput io.Writer // shared with the foreground renderer
+	activeStream    *stream.Server
 }
 
 func New(cfg *config.Config, eng *engine.Engine, agg *aggregator.Aggregator, st *state.State, hs *health.Store) *App {
@@ -137,6 +139,10 @@ func (a *App) shutdown() {
 		a.results.cancel = nil
 	}
 	a.cancelResolve()
+	if a.activeStream != nil {
+		_ = a.activeStream.Close()
+		a.activeStream = nil
+	}
 	if a.appCancel != nil {
 		a.appCancel()
 	}
@@ -169,6 +175,12 @@ func prewarmProviderURLs(cfg *config.Config) []string {
 		}
 		if bases := p.BaseURLs(); len(bases) > 0 {
 			urls = append(urls, bases[0])
+			if id == "knaben" && (strings.Contains(bases[0], "knaben.org") || strings.Contains(bases[0], "knaben.eu")) {
+				urls = append(urls, "https://api.knaben.org/v1")
+			}
+			if id == "eztv" && strings.Contains(bases[0], "eztv") {
+				urls = append(urls, "https://api.tvmaze.com")
+			}
 		} else if p.SearchURL != "" {
 			raw := strings.ReplaceAll(strings.ReplaceAll(p.SearchURL, "{query}", "test"), "%s", "test")
 			urls = append(urls, raw)
@@ -426,6 +438,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case verifyDoneMsg:
 		return a, a.onVerifyDone(msg)
+
+	case streamStartedMsg:
+		return a, a.onStreamStarted(msg)
 
 	case proxyCheckMsg:
 		a.onProxyCheck(msg)

@@ -250,14 +250,20 @@ func (a *App) updateResults(msg tea.Msg) (tea.Model, tea.Cmd) {
 				continue
 			}
 			res := r.rows[i].res
-			if sr.Seeders <= 0 && sr.Leechers <= 0 && res.KnownSeeders() {
+			// Do not downgrade known positive seeders to 0 or turn unknown-swarm
+			// torrents (private/Torznab/Nyaa) into dead 0-seeder rows when the 3
+			// default public UDP trackers don't track the hash.
+			if sr.Seeders <= 0 && (sr.Leechers <= 0 || !res.KnownSeeders() || res.Seeders > 0) {
 				continue
 			}
-			if res.Seeders != sr.Seeders || res.Leechers != sr.Leechers || !res.KnownSeeders() || !res.KnownLeechers() {
+			if res.Seeders != sr.Seeders || res.Leechers != sr.Leechers || !res.KnownSeeders() || !res.KnownLeechers() || !res.SeedersVerified {
 				res.Seeders = sr.Seeders
 				res.Leechers = sr.Leechers
 				res.SeedersUnknown = false
 				res.LeechersUnknown = false
+				res.SeedersVerified = true
+				res.VerifiedSeeders = sr.Seeders
+				res.VerifiedLeechers = sr.Leechers
 				r.rows[i] = r.newRow(res)
 				changed = true
 			}
@@ -303,6 +309,9 @@ func (a *App) updateResults(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, a.yankDownloadValue("magnet", msg.magnet)
 		}
 		msg.res.Magnet = msg.magnet
+		if msg.play {
+			return a, a.startStreamFromResult(msg.res)
+		}
 		return a, a.launchCmd(msg.res, msg.preview)
 
 	case tea.KeyMsg:
@@ -439,6 +448,10 @@ func (a *App) updateResultsKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "Y":
 		if r.win.cursor >= 0 && r.win.cursor < len(r.visible) {
 			return a, a.yankResult(r.rows[r.visible[r.win.cursor]].res)
+		}
+	case "w", "P":
+		if r.win.cursor >= 0 && r.win.cursor < len(r.visible) {
+			return a, a.playResult(r.rows[r.visible[r.win.cursor]].res)
 		}
 	}
 	r.syncFlatSelection()
@@ -681,6 +694,22 @@ func (r *resultsModel) insertRow(res provider.Result) {
 		return
 	}
 	r.seen[key] = true
+	if hash := res.InfoHash(); hash != "" {
+		if idx, exists := r.hashIdx[hash]; exists && idx >= 0 && idx < len(r.rows) && r.rows[idx].hash == hash {
+			// Compare release metadata richness without paying for full scoring,
+			// noise detection, or view formatting on the discarded duplicate.
+			_, yr := rank.SplitTitle(res.Title)
+			incomingLite := scoredRow{res: res, tags: rank.Parse(res.Title), year: yr, computed: true}
+			keepRes, otherRes := r.rows[idx].res, res
+			if richerRelease(incomingLite, r.rows[idx]) {
+				keepRes, otherRes = otherRes, keepRes
+			}
+			r.rows[idx] = r.newRow(provider.Merge(keepRes, otherRes))
+			r.merged++
+			r.resortPending = true
+			return
+		}
+	}
 	row := r.newRow(res)
 	if row.hash != "" {
 		if _, exists := r.hashIdx[row.hash]; exists && r.mergeRow(row) {
@@ -704,7 +733,8 @@ func (r *resultsModel) newRow(res provider.Result) scoredRow {
 	if hash != "" {
 		identity = "hash:" + hash
 	}
-	_, year := rank.SplitTitle(res.Title)
+	content, year := rank.SplitTitle(res.Title)
+	groupKeyPart, groupLabel := rank.GroupKeyAndLabel(content, year, tags)
 	browseCat := browseCategoryFor(res.Category)
 	releaseGroup := tags.Group
 	if releaseGroup == "" {
@@ -735,11 +765,9 @@ func (r *resultsModel) newRow(res provider.Result) scoredRow {
 		year:              year,
 		trackerCount:      res.TrackerCountFast(),
 		browseCat:         browseCat,
-		readableTitle:     readableReleaseTitle(res.Title),
 		releaseGroup:      releaseGroup,
-		groupKey:          browseCat + "|" + rank.GroupKey(res.Title, tags),
-		groupLabel:        rank.GroupLabel(res.Title, tags),
-		fingerprint:       computeLeafFingerprint(res.Title, tags, releaseGroup),
+		groupKey:          browseCat + "|" + groupKeyPart,
+		groupLabel:        groupLabel,
 		noiseReasons:      noiseReasons,
 		suspiciousReasons: suspReasons,
 	}

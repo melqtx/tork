@@ -205,6 +205,16 @@ func (a *App) updateGraphKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		return a, a.yankResult(res)
+	case "w", "P":
+		it, ok := currentItem(items, r.gwin.cursor)
+		if !ok {
+			return a, nil
+		}
+		res, ok := r.graphResultForItem(it)
+		if !ok {
+			return a, nil
+		}
+		return a, a.playResult(res)
 	}
 	r.syncGraphSelection()
 	return a, a.maybeScheduleHoverPrefetch()
@@ -481,10 +491,10 @@ func (r *resultsModel) graphLeafWith(g *group, leaf int, lay graphLayout, width 
 // codec, HDR/DV, and the scene group. It intentionally skips resolution and
 // season - the group label already fixes those.
 func leafFingerprint(row scoredRow) string {
-	if row.computed {
+	if row.fingerprint != "" {
 		return row.fingerprint
 	}
-	return computeLeafFingerprint(row.res.Title, row.tags, "")
+	return computeLeafFingerprint(row.res.Title, row.tags, row.releaseGroup)
 }
 
 func computeLeafFingerprint(title string, tags rank.Tags, releaseGroup string) string {

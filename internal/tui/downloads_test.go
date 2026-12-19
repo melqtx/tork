@@ -15,8 +15,11 @@ import (
 	"github.com/melqtx/tork/internal/clipboard"
 	"github.com/melqtx/tork/internal/config"
 	"github.com/melqtx/tork/internal/engine"
+	"github.com/melqtx/tork/internal/filemove"
 	"github.com/melqtx/tork/internal/state"
 )
+
+func init() { filemove.SetSkipOSTrashForTests(true) }
 
 func TestDownloadItemsShowsMissingCompletedData(t *testing.T) {
 	cfg := &config.Config{DownloadDir: t.TempDir(), SeedAfterComplete: true}
