@@ -75,6 +75,36 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "search":
+			if err := runSearchCLI(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "tork:", err)
+				os.Exit(1)
+			}
+			return
+		case "add":
+			if err := runAddCLI(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "tork:", err)
+				os.Exit(1)
+			}
+			return
+		case "pause", "resume", "rm":
+			if err := runActionCLI(os.Args[1], os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "tork:", err)
+				os.Exit(1)
+			}
+			return
+		case "limits":
+			if err := runLimitsCLI(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "tork:", err)
+				os.Exit(1)
+			}
+			return
+		case "web":
+			if err := runWebUI(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "tork:", err)
+				os.Exit(1)
+			}
+			return
 		case "-h", "--help", "help":
 			printHelp()
 			return
@@ -82,6 +112,20 @@ func main() {
 			fmt.Println("tork " + resolveVersion())
 			return
 		}
+	}
+	if len(os.Args) > 1 && os.Args[1] == "sources" {
+		if err := runSources(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "tork:", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "play" {
+		if err := runPlay(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "tork:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "autopilot" {
 		if err := runAutopilot(os.Args[2:]); err != nil {
@@ -120,17 +164,33 @@ func printHelp() {
 Usage:
   tork [--evil] [-d DIR] [MAGNET | INFOHASH | TORRENT_URL | TORRENT_FILE]
   tork [--evil] [-d DIR] --torrent-url URL
+  tork play [--player NAME] [--json] [-d DIR] <MAGNET | FILE | QUERY>
+  tork search [-n N] [--json] <QUERY>
+  tork add [-d DIR] <MAGNET | INFOHASH | FILE | URL>
+  tork pause | resume | rm [--delete] <HASH | all>
+  tork limits [--down RATE] [--up RATE]
+  tork web [--addr 127.0.0.1:47919] [--lan]
+  tork sources [add <PROWLARR|JACKETT|TORZNAB_URL> --key <API_KEY>]
   tork autopilot [--dry-run] [--headless] [--yes] [--evil] [-n N] [-d DIR] "query"
   tork doctor [--record] [--engine] [--proxy-check] [-d DIR]
   tork proxy tor|set [SOCKS5_URL]|off|status
-  tork status | stop
+  tork status [--json] | stop
   tork --version
 
 Commands:
+  play        stream a video while it downloads in IINA, mpv, or VLC
+  search      search all enabled sources from the CLI
+  add         queue a torrent in the background session
+  pause       pause one or all transfers in the background session
+  resume      resume one or all transfers in the background session
+  rm          remove a transfer (use --delete to move files to OS Trash)
+  limits      set live download/upload speed limits (e.g. --down 10MB --up 2MB)
+  web         start the embedded local Web UI (--lan for phone/TV with token)
+  sources     list sources or auto-import from Prowlarr / Jackett
   autopilot   search, explain the best choices, then queue them
   doctor      read-only config, disk, state, and provider diagnostic
   proxy       configure or inspect strict SOCKS5 routing
-  status      show the background transfer session (macOS/Linux)
+  status      show the background transfer session (macOS/Linux; supports --json)
   stop        save and stop the background transfer session
 
 Flags:

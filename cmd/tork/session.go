@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/term"
 	"github.com/melqtx/tork/internal/aggregator"
+	"github.com/melqtx/tork/internal/automation"
 	"github.com/melqtx/tork/internal/config"
 	"github.com/melqtx/tork/internal/engine"
 	"github.com/melqtx/tork/internal/health"
@@ -167,15 +169,6 @@ func startSessionDaemon(cfg *config.Config, evil bool) error {
 	return nil
 }
 
-func ensureSession(cfg *config.Config, evil bool) error {
-	if _, err := session.Control(cfg.Dir(), "status"); err == nil {
-		return nil
-	} else if !sessionUnavailable(err) {
-		return err
-	}
-	return startSessionDaemon(cfg, evil)
-}
-
 func runSessionUI(cfg *config.Config, target *intake.Target, downloadOverride string, evil bool) error {
 	w, h, _ := term.GetSize(os.Stdout.Fd())
 	profile, dark := detectTerminalAppearance()
@@ -276,21 +269,44 @@ func runSessionDaemon(args []string) error {
 		return err
 	}
 	cleanup = cleanupFn
+	apiHandlers, closeAPIStream := buildDaemonAPI(cfg, eng, st)
+	defer closeAPIStream()
+	stopAutomation := automation.Start(ctx, cfg, func(aCtx context.Context, target, _, category string) error {
+		_, err := apiHandlers.Add(aCtx, session.APIAddRequest{Target: target, Category: category})
+		return err
+	})
+	defer stopAutomation()
+	stopAPI, apiErr := session.StartAPI(cfg.Dir(), apiHandlers)
+	if apiErr == nil {
+		defer stopAPI()
+	}
 	return session.Serve(ctx, ln, app, hooks)
 }
 
 func runSessionControl(op string, args []string) error {
 	fs := flag.NewFlagSet(op, flag.ContinueOnError)
 	dir := fs.String("config-dir", "", "config directory")
+	asJSON := fs.Bool("json", false, "output detailed session status as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return fmt.Errorf("usage: tork %s [--config-dir DIR]", op)
+		return fmt.Errorf("usage: tork %s [--config-dir DIR] [--json]", op)
 	}
 	cfg, err := loadSessionConfig(*dir, true)
 	if err != nil {
 		return err
+	}
+	if op == "status" && *asJSON {
+		api := session.NewAPIClient(cfg.Dir())
+		st, err := api.Status(context.Background())
+		if err != nil {
+			fmt.Println(`{"running":false,"downloads":[]}`)
+			return nil
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		return enc.Encode(st)
 	}
 	frame, err := session.Control(cfg.Dir(), op)
 	if sessionUnavailable(err) {
