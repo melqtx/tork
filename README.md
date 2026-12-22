@@ -92,6 +92,64 @@ Use `tork --foreground` to stop transfers when the UI closes. Windows uses this
 foreground behavior. Stop an existing background session before switching modes
 or changing its download folder, proxy, or engine settings.
 
+### Browser and playback
+
+On macOS and Linux, run `tork web` to open the browser UI. It shares the
+background session with the terminal. Use `tork web --no-open` to print the URL
+without opening a browser. For a phone or TV on a trusted network, use
+`tork web --lan` and keep the printed token private. The server stays up
+until you stop the session with `tork stop`.
+
+To start watching while a video downloads, pass a query, magnet or torrent file
+to `tork play`. Use `--player` to choose IINA, mpv or VLC.
+
+```sh
+tork play --player mpv ./video.torrent
+```
+
+### Command line
+
+```sh
+tork search -n 5 --json "ubuntu"
+tork add --category linux ./ubuntu.torrent
+tork status --json
+tork limits --down 10MB --up 2MB
+tork pause all
+tork resume all
+```
+
+On macOS and Linux, `add` starts the background session if needed. Use a
+transfer hash from the session to target one download with `pause`, `resume`
+or `rm`. Set a speed limit to `0` to remove it. Plain `tork rm HASH` keeps
+the files. **`tork rm --delete HASH` can permanently delete files** if the
+move to Trash fails.
+
+Use `tork sources` to list your indexers. To import from Prowlarr or Jackett,
+pass the server URL and API key, for example
+`tork sources add http://localhost:9696 --key "$PROWLARR_API_KEY"`.
+
+### Automatic downloads
+
+The background session can watch a folder or check RSS and Atom feeds.
+Both are optional. Add the settings you want to `~/.tork/config.yaml` and
+restart the session. Only use folders and feeds you trust. Matching items
+are queued automatically, including existing matches on the first scan.
+
+```yaml
+watch_dir: ~/Torrents
+rss_rules:
+  - name: Ubuntu desktop
+    url: https://example.org/feed.xml
+    include: 'ubuntu.*desktop'
+    exclude: 'beta|daily'
+    category: linux
+    interval_minutes: 30
+```
+
+Replace the example URL with your feed. Title filters are case-insensitive
+regular expressions. Tork skips previously seen feed entries and appends
+`.added` to successfully processed `.torrent` and `.magnet` files.
+
 ## Keys
 
 Press **?** for all keys on the current screen.

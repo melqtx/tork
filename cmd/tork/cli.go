@@ -474,8 +474,8 @@ func buildDaemonAPI(cfg *config.Config, eng *engine.Engine, st *state.State) (se
 		},
 		Remove: func(req session.APIActionRequest) (session.APIActionResponse, error) {
 			hashes := matchHashes(req.Hash)
-			if len(hashes) == 0 {
-				return session.APIActionResponse{}, fmt.Errorf("no download matches %q", req.Hash)
+			if err := validateRemoval(req.Hash, len(hashes)); err != nil {
+				return session.APIActionResponse{}, err
 			}
 			count := 0
 			for _, h := range hashes {
@@ -778,10 +778,20 @@ func runAddCLI(args []string) error {
 	return nil
 }
 
+func validateRemoval(target string, matches int) error {
+	if matches == 0 {
+		return fmt.Errorf("no download matches %q", target)
+	}
+	if matches > 1 && !strings.EqualFold(strings.TrimSpace(target), "all") {
+		return fmt.Errorf("%q matches %d downloads, use a longer hash or 'all'", target, matches)
+	}
+	return nil
+}
+
 func runActionCLI(op string, args []string) error {
 	fs := flag.NewFlagSet(op, flag.ContinueOnError)
 	cfgDir := fs.String("config-dir", "", "config directory")
-	deleteData := fs.Bool("delete", false, "move downloaded files to OS Trash (rm only)")
+	deleteData := fs.Bool("delete", false, "delete files (permanent if Trash is unavailable, rm only)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

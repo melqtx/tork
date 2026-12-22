@@ -166,7 +166,7 @@ Usage:
   tork [--evil] [-d DIR] --torrent-url URL
   tork play [--player NAME] [--json] [-d DIR] <MAGNET | FILE | QUERY>
   tork search [-n N] [--json] <QUERY>
-  tork add [-d DIR] <MAGNET | INFOHASH | FILE | URL>
+  tork add [-d DIR] [--category NAME] <MAGNET | INFOHASH | FILE | URL>
   tork pause | resume | rm [--delete] <HASH | all>
   tork limits [--down RATE] [--up RATE]
   tork web [--addr 127.0.0.1:47919] [--lan]
@@ -183,7 +183,7 @@ Commands:
   add         queue a torrent in the background session
   pause       pause one or all transfers in the background session
   resume      resume one or all transfers in the background session
-  rm          remove a transfer (use --delete to move files to OS Trash)
+  rm          remove a transfer (--delete may permanently delete files)
   limits      set live download/upload speed limits (e.g. --down 10MB --up 2MB)
   web         start the embedded local Web UI (--lan for phone/TV with token)
   sources     list sources or auto-import from Prowlarr / Jackett

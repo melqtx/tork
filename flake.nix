@@ -29,8 +29,8 @@
           })
         ];
       };
-      version = "0.5.1";
-      vendorHash = "sha256-gQLqY3trLGP/2teQlR+px+/iIKyzEs90pi52ufRXufc=";
+      version = "0.6.0";
+      vendorHash = "sha256-HQS1+dAFU53RECrCj+dlkhGwP0K7XdN0nGV29CSbExk=";
     in
     {
       packages = forAllSystems (
