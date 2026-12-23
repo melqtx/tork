@@ -3,13 +3,13 @@
   buildGoModule,
   fetchFromGitHub,
   writableTmpDirAsHomeHook,
-  version ? "0.5.1",
-  vendorHash ? "sha256-gQLqY3trLGP/2teQlR+px+/iIKyzEs90pi52ufRXufc=",
+  version ? "0.6.0",
+  vendorHash ? "sha256-HQS1+dAFU53RECrCj+dlkhGwP0K7XdN0nGV29CSbExk=",
   source ? fetchFromGitHub {
     owner = "melqtx";
     repo = "tork";
     tag = "v${version}";
-    hash = "sha256-rQ8Ms/+Saa01cLXV2LxCkMhWWudVev9+QzdkQbio8B8=";
+    hash = "sha256-qOp8Maj6w3aUJNEd0swg2TYm1bm3fSQPYr4ejodQCJs=";
   },
 }:
 
