@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anacrolix/generics"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
 	"github.com/anacrolix/torrent/types/infohash"
@@ -203,6 +204,11 @@ func (c *CachedPieceCompletion) Get(pk metainfo.PieceKey) (storage.Completion, e
 
 	c.mu.Lock()
 	b = c.loadEntryLocked(pk.InfoHash)
+	if b.hasBit(b.probed, pk.Index) {
+		cn = storage.Completion{Ok: b.hasBit(b.known, pk.Index), Complete: b.hasBit(b.complete, pk.Index)}
+		c.mu.Unlock()
+		return cn, nil
+	}
 	b.setBit(&b.probed, pk.Index, true)
 	if err == nil && cn.Ok && !b.hasBit(b.known, pk.Index) {
 		b.setBit(&b.known, pk.Index, true)
@@ -292,6 +298,10 @@ func (c *CachedPieceCompletion) GetRange(ih infohash.T, begin, end int) iter.Seq
 		c.mu.Lock()
 		b = c.loadEntryLocked(ih)
 		for _, r := range results {
+			if b.hasBit(b.probed, r.idx) {
+				snapshot[r.idx-begin] = storage.Completion{Ok: b.hasBit(b.known, r.idx), Complete: b.hasBit(b.complete, r.idx)}
+				continue
+			}
 			b.setBit(&b.probed, r.idx, true)
 			if r.err != nil {
 				snapshot[r.idx-begin] = storage.Completion{Err: r.err}
@@ -322,18 +332,21 @@ func yieldSlice(items []storage.Completion) iter.Seq[storage.Completion] {
 	}
 }
 
-func (c *CachedPieceCompletion) Set(pk metainfo.PieceKey, complete bool) error {
+func (c *CachedPieceCompletion) Set(pk metainfo.PieceKey, complete generics.Option[bool]) error {
 	if pk.Index < 0 {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	b := c.loadEntryLocked(pk.InfoHash)
-	if b.hasBit(b.known, pk.Index) && b.hasBit(b.complete, pk.Index) == complete {
+	// An unknown piece must not be restored by a pending legacy lookup.
+	if b.useFallback {
+		b.setBit(&b.probed, pk.Index, true)
+	} else if b.hasBit(b.known, pk.Index) == complete.Ok && b.hasBit(b.complete, pk.Index) == complete.Value {
 		return nil
 	}
-	b.setBit(&b.known, pk.Index, true)
-	b.setBit(&b.complete, pk.Index, complete)
+	b.setBit(&b.known, pk.Index, complete.Ok)
+	b.setBit(&b.complete, pk.Index, complete.Ok && complete.Value)
 	b.dirty = true
 	c.signalDirty()
 	return nil

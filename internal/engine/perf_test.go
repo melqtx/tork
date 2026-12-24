@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anacrolix/generics"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
@@ -30,10 +31,10 @@ func TestCachedPieceCompletionBitsetRangeAndMigration(t *testing.T) {
 	}
 	var ih metainfo.Hash
 	_ = ih.FromHexString("0123456789abcdef0123456789abcdef01234567")
-	if err := legacy.Set(metainfo.PieceKey{InfoHash: ih, Index: 3}, true); err != nil {
+	if err := legacy.Set(metainfo.PieceKey{InfoHash: ih, Index: 3}, generics.Some(true)); err != nil {
 		t.Fatal(err)
 	}
-	if err := legacy.Set(metainfo.PieceKey{InfoHash: ih, Index: 4}, false); err != nil {
+	if err := legacy.Set(metainfo.PieceKey{InfoHash: ih, Index: 4}, generics.Some(false)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -54,7 +55,7 @@ func TestCachedPieceCompletionBitsetRangeAndMigration(t *testing.T) {
 
 	// Set new pieces and verify GetRange.
 	for _, idx := range []int{0, 1, 2, 10, 15} {
-		if err := pc.Set(metainfo.PieceKey{InfoHash: ih, Index: idx}, true); err != nil {
+		if err := pc.Set(metainfo.PieceKey{InfoHash: ih, Index: idx}, generics.Some(true)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -339,5 +340,25 @@ func TestRingRateLimitAndEngineCountsAndStorageReuse(t *testing.T) {
 	active, seeding = eng.Counts()
 	if active != 1 || seeding != 0 {
 		t.Fatalf("active Counts = (%d, %d), want (1, 0)", active, seeding)
+	}
+}
+
+func TestForgetPieceCompletion(t *testing.T) {
+	dir := t.TempDir()
+	key := metainfo.PieceKey{Index: 7}
+	pc := NewCachedPieceCompletion(dir, nil, false)
+	if err := pc.Set(key, generics.Some(true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.Set(key, generics.Option[bool]{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := NewCachedPieceCompletion(dir, nil, false)
+	defer reopened.Close()
+	if got, err := reopened.Get(key); err != nil || got.Ok || got.Complete {
+		t.Fatalf("forgotten piece = %+v, %v", got, err)
 	}
 }
