@@ -1,6 +1,6 @@
 pkgbase = tork
 	pkgdesc = Terminal torrent search and download client
-	pkgver = 0.6.0
+	pkgver = 0.6.1
 	pkgrel = 1
 	url = https://github.com/melqtx/tork
 	arch = x86_64
@@ -9,7 +9,7 @@ pkgbase = tork
 	license = MIT
 	makedepends = go>=1.26.10
 	depends = glibc
-	source = tork-0.6.0.tar.gz::https://github.com/melqtx/tork/archive/refs/tags/v0.6.0.tar.gz
-	sha256sums = 2803ad5d59dd92d355c8df7b72207fba7e84ad5ed4af16e96fb93d72fbbae847
+	source = tork-0.6.1.tar.gz::https://github.com/melqtx/tork/archive/refs/tags/v0.6.1.tar.gz
+	sha256sums = f2fc66bfa0dd7d2a6aa09a1b4932f2f87eaaacdf7025389220cf76969a47617e
 
 pkgname = tork
