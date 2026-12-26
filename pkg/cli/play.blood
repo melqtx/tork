@@ -1,0 +1,364 @@
+/// Live stream-while-downloading playback (`tork-blood play`) backed by
+/// `btorrent` `Session.want_range` dynamic piece deadlines and zero-copy
+/// loopback HTTP Range streaming, plus LAN IPv4 detection for QR codes.
+namespace cli
+
+/// Detects the machine's primary non-loopback LAN IPv4 address (macOS/Linux).
+priv fn detect_lan_ipv4() -> Option<str> needs { std.sys.Process } {
+    let probes: Vec<Vec<str>> = [
+        ["ipconfig", "getifaddr", "en0"],
+        ["ipconfig", "getifaddr", "en1"],
+        ["/bin/sh", "-c", "ifconfig 2>/dev/null | awk '/inet / && !/127\\.0\\.0\\.1/ {print $2; exit}'"],
+        ["/bin/sh", "-c", "hostname -I 2>/dev/null | awk '{print $1}'"],
+    ]
+    for argv in probes {
+        let cmd = std.sys.command(argv[0])
+        for i in 1..argv.len() {
+            std.sys.arg(mut cmd, argv[i])
+        }
+        std.sys.timeout(mut cmd, 1_500_000_000)
+        if (try std.sys.Process.run_status(cmd)).ok() is .Some(out) {
+            if out.status is .Code { code: 0 } {
+                let ip = out.stdout.trim()
+                if is_valid_lan_ipv4(ip) {
+                    return .Some(ip)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_valid_lan_ipv4(ip: str) -> bool {
+    if ip.is_empty() || ip == "127.0.0.1" || ip.starts_with("169.254.") { return false }
+    let parts = ip.split(".")
+    if parts.len() != 4 { return false }
+    for p in parts {
+        let .Some(n) = (try std.num.parse_u64(p)).ok() else { return false }
+        if n > 255 { return false }
+    }
+    true
+}
+
+priv fn run_peers() -> u8 needs { std.sys.Host } {
+    let cfg = config.load_read_only(default_config_dir())
+    let sock = daemon.ipc_socket_path(cfg.dir)
+    match daemon.ipc_call(sock, daemon.IpcRequest { op: "status" }) {
+        .Some(resp) => {
+            if resp.transfers.is_empty() {
+                println("tork daemon running (PID ${resp.pid}) — no active transfers.")
+                return 0
+            }
+            for t in resp.transfers {
+                let pct = t.progress_ppm / 10000
+                let bar = if t.piece_bar.is_empty() {
+                    ""
+                } else {
+                    "  [${engine.render_piece_bar(t.piece_bar)}]"
+                }
+                println("${t.name} [${t.state}] ${pct}% · ↓${core.format_rate(t.download_rate)} · ↑${core.format_rate(t.upload_rate)}${bar}")
+                if t.peers_list.is_empty() {
+                    println("  (no peers connected yet)")
+                } else {
+                    for p in t.peers_list {
+                        let seed_tag = if p.seed { " seed" } else { "" }
+                        let enc_tag = if p.encrypted { " enc" } else { "" }
+                        let choke_tag = if p.choked { " choked" } else { "" }
+                        let client = if p.client.is_empty() { "peer" } else { p.client }
+                        println("  ${p.address}  ${client}  ↓${core.format_rate(p.download_rate)}  ↑${core.format_rate(p.upload_rate)}${seed_tag}${enc_tag}${choke_tag}")
+                    }
+                }
+            }
+            0
+        }
+        .None => {
+            println("No tork daemon running (start with `tork daemon`).")
+            1
+        }
+    }
+}
+
+/// Streams a torrent (magnet, infohash, `.torrent`, or search query) while
+/// downloading, prioritizing pieces around the player's live HTTP Range seeks.
+priv fn run_play(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, http.Client } {
+    let player_pref = ""
+    let dl_dir = ""
+    let no_launch = false
+    let terms: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--player" || a == "-p") && i + 1 < args.len() {
+            player_pref = args[i + 1].clone()
+            i += 2
+        } else if (a == "-d" || a == "--download-dir") && i + 1 < args.len() {
+            dl_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--no-launch" {
+            no_launch = true
+            i += 1
+        } else {
+            terms.push(a.clone())
+            i += 1
+        }
+    }
+
+    let raw = std.text.join(terms, " ").trim()
+    if raw.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork play [--player iina|mpv|vlc] [--no-launch] [-d DIR] <query | magnet | .torrent>")
+        return 2
+    }
+
+    let cfg = config.load_read_only(default_config_dir())
+    let target_dir = if dl_dir.is_empty() { cfg.download_dir.clone() } else { dl_dir }
+    let _ = (try std.sys.Fs.make_dir_all(target_dir)).ok()
+    let player = if player_pref.is_empty() { cfg.player.clone() } else { player_pref }
+
+    let classified = core.classify_input(raw)
+    if classified.kind == .Query && !(std.sys.Fs.exists(raw) ?? false) {
+        std.sys.Stdio.eprintln("Searching for \"${raw}\"…")
+        let summary = fetch.search_cached(cfg.dir, raw, cfg.ranking, false)
+        let picked: Option<(str, str)> = for item in summary.results {
+            if item.result.seeders > 0 && !item.result.magnet.is_empty() {
+                break .Some((item.result.title.clone(), item.result.magnet.clone()))
+            }
+        } else {
+            .None
+        }
+        match picked {
+            .Some((title, magnet)) => {
+                println("Selected: $title")
+                classified = core.classify_input(magnet)
+            }
+            .None => {
+                std.sys.Stdio.eprintln("tork play: no seeded releases found for \"$raw\"")
+                return 1
+            }
+        }
+    }
+
+    let eng_cfg = build_engine_config(cfg, target_dir)
+    try { run_play_live(classified, target_dir, player, no_launch, move eng_cfg)? } catch {
+        btorrent.Error { message, .. } => { std.sys.Stdio.eprintln("tork play: $message"); return 1 },
+        btorrent.Fault { message, .. } => { std.sys.Stdio.eprintln("tork play: $message"); return 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("tork play: local stream server I/O error"); return 1 },
+    }
+    0
+}
+
+priv fn run_play_live(
+    classified: core.ClassifiedInput,
+    dl_dir: str,
+    player_pref: str,
+    no_launch: bool,
+    move eng_cfg: engine.Config,
+) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, http.Client } fails { btorrent.Error, btorrent.Fault, std.sys.IoError } {
+    let (sess, lanes) = btorrent.start(eng_cfg.to_btorrent())?
+    defer lanes.close()
+
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        let eng = engine.Engine { session: sess, config: eng_cfg }
+        defer engine.Engine.stop(move eng)
+
+        let id = match classified.kind {
+            .Magnet | .InfoHashV1 | .InfoHashV2 => eng.add_magnet(classified.value, dl_dir)?,
+            .LocalTorrentHint | .Query => {
+                let params = btorrent.load_torrent(classified.value, dl_dir, btorrent.TorrentLimits {})?
+                eng.session.add(move params)?.torrent
+            }
+            .TorrentUrl => {
+                let req = http.ClientRequest.get(classified.value)
+                    .with_max_response_bytes(16 * 1024 * 1024)
+                    .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 12_000, total_ms: 25_000, idle_ms: 12_000 })
+                let .Some(resp) = (try http.execute_with_redirects(req, http.RedirectConfig {})).ok() else {
+                    std.sys.Stdio.eprintln("tork play: failed to fetch torrent URL: ${classified.value}")
+                    return
+                }
+                if !resp.is_ok() {
+                    std.sys.Stdio.eprintln("tork play: torrent URL returned HTTP ${resp.status}")
+                    return
+                }
+                eng.add_torrent_bytes(resp.bytes(), dl_dir, move [])?
+            }
+        }
+
+        std.sys.Stdio.eprintln("Fetching torrent metadata…")
+        loop {
+            let _ = eng.session.wait_alerts(50_000_000)?
+            let st = eng.session.status(id)?
+            if st.has_metadata { break }
+        }
+
+        let meta_bytes = eng.session.metainfo(id)?
+        let meta = btorrent.Metainfo.parse(meta_bytes)?
+        let candidates: Vec<stream.FileEntry> = Vec.with_capacity(meta.layout.files.len())
+        for f in meta.layout.files {
+            candidates.push(stream.FileEntry {
+                path: if f.pad { "" } else { f.path.clone() },
+                size: if f.pad { 0 } else { f.size },
+            })
+        }
+
+        let .Some(vid_idx) = stream.pick_video_file(candidates) else {
+            std.sys.Stdio.eprintln("tork play: no playable video file found in torrent")
+            return
+        }
+        let video = meta.layout.files[vid_idx]
+        let file_idx = vid_idx.to_u32()
+        let file_size = video.size
+        let disk_path = std.path.join(dl_dir, video.path)
+        let mime = stream.mime_type_for_path(video.path)
+
+        // Prioritize the head (8 MiB) + tail (2 MiB for MP4 moov/MKV cues) immediately!
+        let head_len = if file_size < 8 * core.MIB { file_size } else { 8 * core.MIB }
+        let _ = eng.session.want_range(id, file_idx, 0, head_len)?
+        if file_size > 2 * core.MIB {
+            let _ = eng.session.want_range(id, file_idx, file_size - 2 * core.MIB, 2 * core.MIB)?
+        }
+
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let _ = (try std.sys.Net.set_nonblocking(listener, true)).ok()
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stream_url = "http://127.0.0.1:${port}/video"
+
+        println("Streaming: ${video.path} (${core.format_bytes(file_size)})")
+        println("Stream URL: $stream_url")
+
+        let launched = false
+        let last_status: u64 = 0
+
+        loop {
+            // Launch player once first 256 KiB (or entire file) is verified on disk.
+            if !launched && !no_launch {
+                let ready = eng.session.want_range(id, file_idx, 0, head_len)?
+                let need = if file_size < 256 * core.KIB { file_size } else { 256 * core.KIB }
+                if ready >= need {
+                    launched = true
+                    match stream.launch_player(player_pref, stream.PlayTarget { stream_url: stream_url.clone(), title: video.path.clone() }) {
+                        .Some(p) => println("Launched $p -> $stream_url"),
+                        .None => println("Open $stream_url in your video player (no iina/mpv/vlc detected)."),
+                    }
+                }
+            }
+
+            // Serve any pending HTTP Range requests from the player using `want_range`.
+            loop {
+                let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+                serve_play_conn(move conn, mut eng, id, file_idx, disk_path, file_size, mime)
+            }
+
+            let _ = eng.session.wait_alerts(25_000_000)?
+            let snap = eng.snapshot(id)?
+            let now = std.sys.Clock.now()
+            if now - last_status >= 1_000_000_000 {
+                last_status = now
+                let pct = snap.progress_ppm / 10000
+                let bar = engine.render_piece_bar(snap.piece_bar)
+                std.sys.Stdio.eprintln("stream ${pct}% · ↓${core.format_rate(snap.download_rate)} · ${snap.peers} peers  [${bar}]")
+            }
+            if snap.paused { break }
+        }
+    }
+}
+
+priv fn serve_play_conn(
+    move conn: std.os.Fd,
+    mut eng: engine.Engine,
+    id: btorrent.TorrentId,
+    file_idx: u32,
+    disk_path: str,
+    file_size: u64,
+    mime: str,
+) needs { std.sys.Host, btorrent.device.Device } {
+    defer std.sys.Net.close_quiet(move conn)
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let n = (try std.sys.Net.recv_upto(conn, mut rx, 16384)).ok() ?? 0
+    if n == 0 { return }
+    let raw = (try rx.to_str()).ok() ?? ""
+    let lines = raw.split("\r\n")
+    if lines.is_empty() { return }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2 { return }
+    let is_head = req_parts[0] == "HEAD"
+    let range_hdr = ""
+    for i in 1..lines.len() {
+        if core.split_once(lines[i], ":") is .Some(pair) {
+            if core.to_ascii_lower(pair.0.trim()) == "range" {
+                range_hdr = pair.1.trim()
+            }
+        }
+    }
+
+    let (start, req_end, is_partial) = if !range_hdr.is_empty() {
+        match stream.parse_byte_range(range_hdr, file_size) {
+            .Some(r) => (r.start, r.end, true),
+            .None => (0u64, if file_size > 0 { file_size - 1 } else { 0u64 }, false),
+        }
+    } else {
+        (0u64, if file_size > 0 { file_size - 1 } else { 0u64 }, false)
+    }
+
+    if is_head || file_size == 0 {
+        let hdr = std.bytes.Bytes.new()
+        hdr.push_str("HTTP/1.1 200 OK\r\n")
+        hdr.push_str("Content-Type: ${mime}\r\n")
+        hdr.push_str("Accept-Ranges: bytes\r\n")
+        hdr.push_str("Content-Length: ${file_size}\r\n")
+        hdr.push_str("Connection: close\r\n\r\n")
+        let _ = (try std.sys.Net.send(conn, hdr.view_of())).ok()
+        return
+    }
+
+    // Cap single HTTP response slice to 4 MiB so scrub seeks stay snappy and bounded.
+    let max_slice: u64 = 4 * core.MIB
+    let want_len = if (req_end - start + 1) > max_slice { max_slice } else { req_end - start + 1 }
+
+    // Tell btorrent we need bytes at `start` urgently and wait up to 8s for verified bytes.
+    let ready: u64 = 0
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    loop {
+        ready = (try eng.session.want_range(id, file_idx, start, want_len)).ok() ?? 0
+        if ready > 0 { break }
+        if std.sys.Clock.now() >= deadline { break }
+        let _ = (try eng.session.wait_alerts(30_000_000)).ok()
+    }
+    if ready == 0 {
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))).ok()
+        return
+    }
+
+    let send_len = if ready < want_len { ready } else { want_len }
+    let send_end = start + send_len - 1
+    let .Some(fd) = (try std.sys.Fs.open(disk_path, std.sys.OpenHow.Read)).ok() else {
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))).ok()
+        return
+    }
+    defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+
+    let hdr = std.bytes.Bytes.with_capacity(256)
+    if is_partial || send_len < file_size {
+        hdr.push_str("HTTP/1.1 206 Partial Content\r\n")
+        hdr.push_str("Content-Range: bytes ${start}-${send_end}/${file_size}\r\n")
+    } else {
+        hdr.push_str("HTTP/1.1 200 OK\r\n")
+    }
+    hdr.push_str("Content-Type: ${mime}\r\n")
+    hdr.push_str("Accept-Ranges: bytes\r\n")
+    hdr.push_str("Content-Length: ${send_len}\r\n")
+    hdr.push_str("Connection: close\r\n\r\n")
+    if (try std.sys.Net.send(conn, hdr.view_of())).is_err() { return }
+
+    let off = start
+    let rem = send_len
+    while rem > 0 {
+        let sent = (try std.sys.Net.sendfile(conn, fd, off, rem)).ok() ?? 0
+        if sent == 0 { break }
+        off += sent
+        rem -= sent
+    }
+}

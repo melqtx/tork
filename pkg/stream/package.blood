@@ -1,0 +1,8 @@
+/// Video/subtitle selection, SRT->WebVTT conversion, HTTP Range parsing,
+/// local video player launching, and streaming helpers for tork.
+Package {
+    name: "stream"
+    caps: [.Clock, .Env, .Fs, .Net, .Process]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process]
+    deps: [Dep { name: "core" }]
+}

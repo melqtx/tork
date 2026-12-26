@@ -1,0 +1,15 @@
+/// Interactive terminal UI for tork in Blood (raw-mode ANSI renderer,
+/// Home / Results / Downloads / Sources views, live search and queue control).
+Package {
+    name: "tui"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "config", caps: [.Env, .Fs] }
+        Dep { name: "search" }
+        Dep { name: "fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

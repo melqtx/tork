@@ -1,0 +1,458 @@
+/// Ratatui-inspired ANSI widgets, 24-bit TrueColor palette, smooth animation
+/// primitives, and ANSI-aware Unicode layout helpers for the tork TUI.
+namespace tui
+
+pub const SYNC_BEGIN: str = "\x1b[?2026h"
+pub const SYNC_END: str = "\x1b[?2026l"
+pub const HOME_CURSOR: str = "\x1b[H"
+pub const CLEAR_EOL: str = "\x1b[K"
+pub const CLEAR_BELOW: str = "\x1b[J"
+pub const ALT_ON: str = "\x1b[?1049h\x1b[?25l"
+pub const ALT_OFF: str = "\x1b[?25h\x1b[?1049l"
+pub const BOLD: str = "\x1b[1m"
+pub const RESET: str = "\x1b[0m"
+
+// Refined 24-bit TrueColor cozy-emerald dark palette (theme-independent)
+pub const C_BRAND: str = "\x1b[38;2;126;231;135m"        // #7ee787 fresh mint accent
+pub const C_BRAND_BRIGHT: str = "\x1b[1m\x1b[38;2;167;243;208m" // #a7f3d0 luminous mint glint
+pub const C_BRAND2: str = "\x1b[38;2;143;185;150m"       // #8fb996 soft sage keys
+pub const C_CYAN: str = "\x1b[38;2;94;234;212m"          // #5eead4 active download / shimmer
+pub const C_CYAN_BRIGHT: str = "\x1b[1m\x1b[38;2;153;246;228m"  // #99f6e4 pulse highlight
+pub const C_LOGO_TOP: str = "\x1b[1m\x1b[38;2;184;245;200m"     // #b8f5c8 pale mint top row
+pub const C_LOGO_BOT: str = "\x1b[1m\x1b[38;2;76;169;115m"      // #4ca973 forest emerald bottom row
+pub const C_FG: str = "\x1b[38;2;230;237;243m"           // #e6edf3 crisp primary text
+pub const C_FG_BOLD: str = "\x1b[1m\x1b[38;2;240;246;252m"
+pub const C_DIM: str = "\x1b[38;2;148;163;184m"          // #94a3b8 secondary text
+pub const C_FAINT: str = "\x1b[38;2;92;106;122m"         // #5c6a7a faint labels / unfilled rail
+pub const C_RULE: str = "\x1b[38;2;54;63;74m"            // #363f4a subtle box borders & hairlines
+pub const C_BORDER_FOCUS: str = "\x1b[38;2;86;211;100m"  // #56d364 focused panel border
+pub const C_SEL_BG: str = "\x1b[48;2;22;42;37m\x1b[38;2;240;246;252m\x1b[1m" // #162a25 sleek emerald-slate row
+pub const C_SEL_BG_ONLY: str = "\x1b[48;2;22;42;37m"
+pub const C_PILL_ACTIVE: str = "\x1b[48;2;26;56;44m\x1b[38;2;167;243;208m\x1b[1m"
+pub const C_GREEN: str = "\x1b[38;2;126;231;135m"        // #7ee787 healthy / done / seeders
+pub const C_AMBER: str = "\x1b[38;2;242;204;96m"         // #f2cc60 paused / mid health
+pub const C_ROSE: str = "\x1b[38;2;244;112;103m"         // #f47067 leechers / low / error
+pub const C_BLUE: str = "\x1b[38;2;121;192;255m"         // #79c0ff info / metadata / eztv
+pub const C_VIOLET: str = "\x1b[38;2;210;168;255m"       // #d2a8ff nyaa / special tags
+
+/// Smooth 10-frame Braille spinner inspired by Ratatui / throbber widgets.
+pub fn braille_spinner(tick: u64) -> str {
+    match tick % 10 {
+        0 => "⠋",
+        1 => "⠙",
+        2 => "⠹",
+        3 => "⠸",
+        4 => "⠼",
+        5 => "⠴",
+        6 => "⠦",
+        7 => "⠧",
+        8 => "⠇",
+        _ => "⠏",
+    }
+}
+
+/// Subtle animated cat mascot for the Home screen (periodic blink & ear perk).
+pub fn home_cat_lines(tick: u64, searching: bool) -> Vec<str> {
+    if searching {
+        let sp = braille_spinner(tick)
+        return [
+            "${C_BRAND} /\\_/\\ ${RESET}",
+            "${C_FG_BOLD}( •̀.̫•́ )${RESET} ${C_CYAN}${sp}${RESET}",
+            "${C_DIM} > ^ < ${RESET}",
+        ]
+    }
+    let phase = tick % 56
+    let ears = if phase == 28 || phase == 29 { " /\\_/\\ " } else { " /\\_/\\ " }
+    let face = if phase == 46 || phase == 47 {
+        "( -.- )"
+    } else if phase == 18 {
+        "( ^.o )"
+    } else {
+        "( ^.^ )"
+    }
+    let paws = if phase == 28 || phase == 29 { " > w < " } else { " > ^ < " }
+    [
+        "${C_DIM}${ears}${RESET}",
+        "${C_FG}${face}${RESET}",
+        "${C_DIM}${paws}${RESET}",
+    ]
+}
+
+/// Animated mint-to-forest `TORK` wordmark with a gentle specular glint sweep.
+pub fn shimmer_logo_lines(tick: u64) -> (str, str) {
+    let top_glyphs: [str; 15] = ["▀", "█", "▀", " ", "█", "▀", "█", " ", "█", "▀", "█", " ", "█", "▄", "▀"]
+    let bot_glyphs: [str; 15] = [" ", "█", " ", " ", "█", "▄", "█", " ", "█", "▀", "▄", " ", "█", "▀", "▄"]
+    let sweep = tick % 44
+    let top = std.bytes.Bytes.with_capacity(256)
+    let bot = std.bytes.Bytes.with_capacity(256)
+    for i in 0..15 {
+        let glint = sweep < 18 && (i == sweep || (sweep > 0 && i == sweep - 1))
+        if glint {
+            top.push_str(C_BRAND_BRIGHT)
+            bot.push_str(C_BRAND)
+        } else {
+            top.push_str(C_LOGO_TOP)
+            bot.push_str(C_LOGO_BOT)
+        }
+        top.push_str(top_glyphs[i])
+        bot.push_str(bot_glyphs[i])
+    }
+    top.push_str(RESET)
+    bot.push_str(RESET)
+    ((try top.to_str()).ok() ?? "", (try bot.to_str()).ok() ?? "")
+}
+
+/// Cozy sleeping cat animation for empty Downloads state with drifting `z Z`.
+pub fn sleeping_cat_lines(tick: u64) -> Vec<(str, u64)> {
+    let zzz = match (tick / 5) % 4 {
+        0 => "${C_FAINT}~ ${C_DIM}z ${C_BRAND2}Z${RESET}",
+        1 => "${C_FAINT}~  ${C_DIM}z ${C_BRAND}Z${RESET}",
+        2 => "${C_FAINT}~ ${C_DIM}z  ${C_FAINT}z${RESET}",
+        _ => "${C_FAINT}~   ${C_DIM}z ${RESET}",
+    }
+    [
+        ("${C_DIM}    |\\      _,,,---,,_  ${zzz}", 29),
+        ("${C_DIM}    /,`.-'`'    -.  ;-;;,_   ${RESET}", 29),
+        ("${C_DIM}   |,4-  ) )-,_..;\\ (  `'-'  ${RESET}", 29),
+        ("${C_DIM}  '---''(_/--'  `-'\\_)       ${RESET}", 29),
+    ]
+}
+
+@derive(Copy, Eq, Show)
+pub struct GaugeFlags {
+    pub paused: bool = false
+    pub selected: bool = false
+}
+
+/// Ratatui-style `LineGauge` widget: crisp thin `━`/`╸`/`─` progress rail that
+/// never fuses vertically across adjacent rows, with live shimmer while active
+/// and a radar pulse when awaiting metadata.
+pub fn render_line_gauge(
+    progress_ppm: u32,
+    width: u64,
+    state: str,
+    tick: u64,
+    flags: GaugeFlags,
+) -> str {
+    if width == 0 { return "" }
+    let bg = if flags.selected { C_SEL_BG_ONLY } else { "" }
+    let end_seq = if flags.selected { C_SEL_BG } else { RESET }
+
+    // Animated scanning pulse when fetching metadata or active at 0%.
+    if !flags.paused && (state == "fetching" || state == "checking" || (state == "downloading" && progress_ppm == 0)) {
+        let span = if width > 2 { width - 1 } else { 1 }
+        let cycle = span * 2
+        let pos_raw = tick % cycle
+        let pos = if pos_raw < span { pos_raw } else { cycle - pos_raw }
+        let out = std.bytes.Bytes.with_capacity(width * 24)
+        for i in 0..width {
+            if i == pos {
+                out.push_str("${bg}${C_CYAN_BRIGHT}━")
+            } else if (i + 1 == pos) || (pos + 1 == i) {
+                out.push_str("${bg}${C_CYAN}╸")
+            } else {
+                out.push_str("${bg}${C_RULE}─")
+            }
+        }
+        out.push_str(end_seq)
+        return (try out.to_str()).ok() ?? ""
+    }
+
+    let ppm = if progress_ppm > 1_000_000 { 1_000_000 } else { progress_ppm.to_u64() }
+    let total_halves = (ppm * width * 2) / 1_000_000
+    let full = total_halves / 2
+    let half = total_halves % 2
+
+    let is_done = state == "done" || state == "seeding" || ppm >= 1_000_000
+    let fill_col = if flags.paused {
+        C_AMBER
+    } else if is_done {
+        C_GREEN
+    } else {
+        C_CYAN
+    }
+    let shimmer_pos: u64 = if !flags.paused && !is_done && full > 1 {
+        tick % (full + 6)
+    } else {
+        9999
+    }
+
+    let out = std.bytes.Bytes.with_capacity(width * 24)
+    for i in 0..width {
+        if i < full {
+            if i == shimmer_pos || (shimmer_pos > 0 && i + 1 == shimmer_pos) {
+                out.push_str("${bg}${C_CYAN_BRIGHT}━")
+            } else {
+                out.push_str("${bg}${fill_col}━")
+            }
+        } else if i == full && half == 1 {
+            out.push_str("${bg}${fill_col}╸")
+        } else {
+            out.push_str("${bg}${C_RULE}─")
+        }
+    }
+    out.push_str(end_seq)
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Renders a 2-row high-resolution throughput sparkline chart (Ratatui-style)
+/// with 16 vertical resolution levels across two rows (` ` + `▁..█`).
+pub fn render_dual_sparkline(samples: [u64], width: u64) -> (str, str) {
+    if width == 0 { return ("", "") }
+    let peak: u64 = 1
+    for v in samples {
+        if v > peak { peak = v }
+    }
+    let top = std.bytes.Bytes.with_capacity(width * 20)
+    let bot = std.bytes.Bytes.with_capacity(width * 20)
+    let n = samples.len()
+    let pad = if width > n { width - n } else { 0 }
+    let start = if n > width { n - width } else { 0 }
+
+    for _ in 0..pad {
+        top.push_str(" ")
+        bot.push_str("${C_RULE}▁")
+    }
+    for idx in start..n {
+        let v = samples[idx]
+        if v == 0 {
+            top.push_str(" ")
+            bot.push_str("${C_RULE}▁")
+            continue
+        }
+        let lvl = (v * 15) / peak
+        if lvl <= 7 {
+            top.push_str(" ")
+            bot.push_str(C_BRAND)
+            bot.push_str(eighth_block(lvl + 1))
+        } else {
+            top.push_str(C_CYAN)
+            top.push_str(eighth_block(lvl - 7))
+            bot.push_str(C_BRAND)
+            bot.push_str("█")
+        }
+    }
+    top.push_str(RESET)
+    bot.push_str(RESET)
+    ((try top.to_str()).ok() ?? "", (try bot.to_str()).ok() ?? "")
+}
+
+priv fn eighth_block(level: u64) -> str {
+    match level {
+        0 => " ",
+        1 => "▁",
+        2 => "▂",
+        3 => "▃",
+        4 => "▄",
+        5 => "▅",
+        6 => "▆",
+        7 => "▇",
+        _ => "█",
+    }
+}
+
+/// Renders a single-row 8-level UTF-8 sparkline (`▁▂▃▄▅▆▇█`).
+pub fn render_sparkline(samples: [u64]) -> str {
+    if samples.is_empty() { return "" }
+    let peak: u64 = 1
+    for v in samples {
+        if v > peak { peak = v }
+    }
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 3)
+    for v in samples {
+        let idx = (v * 7) / peak
+        out.push_str(eighth_block(idx + 1))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Renders piece-bar buckets (`0..4`) as a compact UTF-8 heatmap (`·░▒▓█`).
+pub fn render_mini_bar(buckets: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(buckets.len() * 3)
+    for b in buckets {
+        match b {
+            4 => out.push_str("█"),
+            3 => out.push_str("▓"),
+            2 => out.push_str("▒"),
+            1 => out.push_str("░"),
+            _ => out.push_str("·"),
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Renders an elegant Ratatui-style Inspector piece map using crisp delicate
+/// `▪` / `▫` / `·` cells colored by completion density so pieces read clearly
+/// without heavy solid blocks.
+pub fn render_piece_map_styled(buckets: [u8], state: str, paused: bool, tick: u64) -> str {
+    if buckets.is_empty() {
+        let pulse = braille_spinner(tick)
+        return "${C_FAINT}${pulse} awaiting piece map…${RESET}"
+    }
+    let out = std.bytes.Bytes.with_capacity(buckets.len() * 24)
+    let active_idx = tick % buckets.len()
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        match b {
+            4 => {
+                if paused { out.push_str("${C_AMBER}▪") } else { out.push_str("${C_GREEN}▪") }
+            }
+            3 => out.push_str("${C_CYAN}▪"),
+            2 => out.push_str("${C_CYAN}▫"),
+            1 => out.push_str("${C_BLUE}▫"),
+            _ => {
+                if !paused && state == "downloading" && i == active_idx {
+                    out.push_str("${C_CYAN}·")
+                } else {
+                    out.push_str("${C_RULE}·")
+                }
+            }
+        }
+    }
+    out.push_str(RESET)
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Formats `progress_ppm` (`0..1_000_000`) cleanly as `100%`, `42.5%`, or `0.0%`.
+pub fn format_pct_precise(progress_ppm: u32) -> str {
+    if progress_ppm >= 1_000_000 { return "100%" }
+    let tenths = progress_ppm / 1000
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac}%"
+}
+
+/// Estimates remaining download ETA from transferred bytes and current rate.
+pub fn format_eta(done: u64, wanted: u64, rate: u64, state: str, paused: bool) -> str {
+    if state == "seeding" || state == "done" || (wanted > 0 && done >= wanted) {
+        return "done"
+    }
+    if paused { return "paused" }
+    if state == "fetching" { return "meta" }
+    if rate == 0 || wanted == 0 || done >= wanted { return "—" }
+    let secs = (wanted - done) / rate
+    if secs < 60 {
+        "${secs}s"
+    } else if secs < 3600 {
+        let m = secs / 60
+        let s = secs % 60
+        "${m}m ${s}s"
+    } else if secs < 86400 {
+        let h = secs / 3600
+        let m = (secs % 3600) / 60
+        "${h}h ${m}m"
+    } else {
+        let d = secs / 86400
+        "${d}d+"
+    }
+}
+
+/// Computes the visible terminal column width of a string, skipping ANSI CSI
+/// escape sequences (`\x1b[...m`) and counting Unicode scalar values cleanly.
+pub fn visible_width(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 27 && i + 1 < n && s.byte(i + 1) == '[' {
+            i += 2
+            while i < n {
+                let c = s.byte(i)
+                i += 1
+                if c >= 64 && c <= 126 { break }
+            }
+            continue
+        }
+        // Advance one UTF-8 scalar
+        let d = std.text.decode_char(s, i)
+        let step = if d.len > 0 { d.len } else { 1 }
+        i += step
+        cols += 1
+    }
+    cols
+}
+
+/// Truncates a plain (non-ANSI) UTF-8 string to at most `max_cols` characters,
+/// appending `…` cleanly on a UTF-8 character boundary.
+pub fn truncate_cols(s: str, max_cols: u64) -> str {
+    if max_cols == 0 { return "" }
+    let total = visible_width(s)
+    if total <= max_cols { return s.clone() }
+    if max_cols == 1 { return "…" }
+    let target = max_cols - 1
+    let i: u64 = 0
+    let cols: u64 = 0
+    while i < s.len() && cols < target {
+        let d = std.text.decode_char(s, i)
+        let step = if d.len > 0 { d.len } else { 1 }
+        i += step
+        cols += 1
+    }
+    "${s[0..i]}…"
+}
+
+pub fn repeat_str(s: str, n: u64) -> str {
+    if n == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len() * n)
+    for _ in 0..n { out.push_str(s) }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Pads an ANSI-styled or plain string on the right to exact visible width.
+pub fn pad_right_vis(s: str, width: u64) -> str {
+    let w = visible_width(s)
+    if w >= width { return s.clone() }
+    "${s}${repeat_str(" ", width - w)}"
+}
+
+/// Pads an ANSI-styled or plain string on the left to exact visible width.
+pub fn pad_left_vis(s: str, width: u64) -> str {
+    let w = visible_width(s)
+    if w >= width { return s.clone() }
+    "${repeat_str(" ", width - w)}${s}"
+}
+
+/// Ratatui-style rounded box top border: `╭─ title ──────── right ─╮`.
+pub fn box_top(title: str, right_badge: str, width: u64, focused: bool) -> str {
+    let bcol = if focused { C_BORDER_FOCUS } else { C_RULE }
+    if width < 6 { return "${bcol}╭${repeat_str("─", if width > 2 { width - 2 } else { 0 })}╮${RESET}" }
+    let inner = width - 2
+    let left_part = if title.is_empty() { "" } else { "─ ${title} " }
+    let right_part = if right_badge.is_empty() { "" } else { " ${right_badge} ─" }
+    let lw = visible_width(left_part)
+    let rw = visible_width(right_part)
+    let fill = if inner > lw + rw { inner - lw - rw } else { 0 }
+    "${bcol}╭${left_part}${bcol}${repeat_str("─", fill)}${right_part}${bcol}╮${RESET}"
+}
+
+/// Ratatui-style rounded box content row: `│ <padded content> │`.
+pub fn box_row(content: str, width: u64, focused: bool) -> str {
+    let bcol = if focused { C_BORDER_FOCUS } else { C_RULE }
+    if width < 4 { return "${bcol}││${RESET}" }
+    let inner = width - 4
+    let cw = visible_width(content)
+    let pad = if inner > cw { repeat_str(" ", inner - cw) } else { "" }
+    "${bcol}│${RESET} ${content}${pad} ${bcol}│${RESET}"
+}
+
+/// Ratatui-style rounded box full-bleed row (no extra side spaces — ideal for
+/// selected highlight bars inside panels).
+pub fn box_row_flush(content: str, width: u64, focused: bool) -> str {
+    let bcol = if focused { C_BORDER_FOCUS } else { C_RULE }
+    if width < 2 { return "${bcol}││${RESET}" }
+    let inner = width - 2
+    let cw = visible_width(content)
+    let pad = if inner > cw { repeat_str(" ", inner - cw) } else { "" }
+    "${bcol}│${RESET}${content}${pad}${bcol}│${RESET}"
+}
+
+/// Ratatui-style rounded box bottom border: `╰────────────────────────╯`.
+pub fn box_bot(width: u64, focused: bool) -> str {
+    let bcol = if focused { C_BORDER_FOCUS } else { C_RULE }
+    let inner = if width > 2 { width - 2 } else { 0 }
+    "${bcol}╰${repeat_str("─", inner)}╯${RESET}"
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }

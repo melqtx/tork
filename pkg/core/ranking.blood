@@ -1,0 +1,11 @@
+/// Shared ranking weights persisted in config.yaml and consumed by pkg/search.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub struct RankingWeights {
+    pub seeders: f64 = 40.0
+    pub health: f64 = 15.0
+    pub quality: f64 = 1.0
+    pub trusted: f64 = 12.0
+    pub dead_penalty: f64 = 1000.0
+}

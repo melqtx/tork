@@ -1,0 +1,192 @@
+/// tork configuration loader/parser for ~/.tork/config.yaml.
+namespace config
+
+@derive(Eq, Show)
+pub struct Config {
+    pub dir: str = ""
+    pub download_dir: str = ""
+    pub seed_after_complete: bool = true
+    pub max_connections: i64 = 50
+    pub listen_port: i64 = 0
+    pub search_timeout_seconds: i64 = 15
+    pub preview_before_download: bool = true
+    pub hide_nsfw: bool = true
+    pub hide_linux_isos: bool = false
+    pub player: str = ""
+    pub torrent_interface: str = ""
+    pub storage_mode: str = "file"
+    pub watch_dir: str = ""
+    pub updates: str = "auto"
+    pub max_seed_ratio: f64 = 0.0
+    pub max_seed_minutes: i64 = 0
+    pub on_complete: str = ""
+    pub quiet_hours: str = ""
+    pub quiet_down_limit: str = ""
+    pub quiet_up_limit: str = ""
+    pub rss_url: str = ""
+    pub rss_include: str = ""
+    pub rss_exclude: str = ""
+    pub proxy_socks5: str = ""
+    pub organization: Organization = Organization {}
+    pub ranking: core.RankingWeights = core.RankingWeights {}
+}
+
+pub fn Config.default(dir: str) -> Config {
+    let dl = if dir.ends_with("/.tork") {
+        let home = dir[0..(dir.len() - 6)].clone()
+        std.path.join(std.path.join(home, "Downloads"), "tork")
+    } else {
+        std.path.join(dir, "downloads")
+    }
+    Config {
+        dir: dir.clone(),
+        download_dir: dl,
+    }
+}
+
+pub fn Config.config_path(c: Config) -> str { std.path.join(c.dir, "config.yaml") }
+pub fn Config.state_path(c: Config) -> str { std.path.join(c.dir, "state.json") }
+
+/// Returns the normalized update policy: "auto", "notify", or "off".
+pub fn Config.updates_mode(c: Config) -> str {
+    match core.to_ascii_lower(c.updates.trim()) {
+        "notify" => "notify",
+        "off" | "false" | "disabled" | "none" => "off",
+        _ => "auto",
+    }
+}
+
+/// Parses tork's YAML config subset into a Config initialized with defaults.
+pub fn parse_yaml_config(dir: str, text: str) -> Config {
+    let cfg = Config.default(dir)
+    let section = ""
+    let subsection = ""
+
+    for raw_line in text.lines() {
+        let stripped = strip_yaml_comment(raw_line)
+        let trimmed = stripped.trim()
+        if trimmed.is_empty() { continue }
+
+        let indent = leading_spaces(stripped)
+        let .Some((k_raw, v_raw)) = core.split_once(trimmed, ":") else { continue }
+        let key = unquote_scalar(k_raw.trim())
+        let val = unquote_scalar(v_raw.trim())
+
+        if indent == 0 {
+            if val.is_empty() {
+                section = key
+                subsection = ""
+                continue
+            }
+            section = ""
+            subsection = ""
+            apply_top_level(mut cfg, key, val)
+        } else if indent <= 2 {
+            if val.is_empty() {
+                subsection = key
+                continue
+            }
+            apply_section(mut cfg, section, key, val)
+        } else if section == "organization" && subsection == "folders" {
+            cfg.organization.folders.insert(move key, move val)
+        }
+    }
+    cfg
+}
+
+/// Loads `dir/config.yaml` if present, otherwise returns defaults without mutating disk.
+pub fn load_read_only(dir: str) -> Config needs { std.sys.Fs } {
+    let path = std.path.join(dir, "config.yaml")
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return Config.default(dir)
+    }
+    match (try std.sys.Fs.read_text(path)).ok() {
+        .Some(text) => parse_yaml_config(dir, text),
+        .None => Config.default(dir),
+    }
+}
+
+priv fn apply_top_level(mut cfg: Config, key: str, val: str) {
+    match key {
+        "download_dir" => cfg.download_dir = val.clone(),
+        "seed_after_complete" => if parse_bool(val) is .Some(b) { cfg.seed_after_complete = b },
+        "max_connections" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.max_connections = n },
+        "listen_port" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.listen_port = n },
+        "search_timeout_seconds" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.search_timeout_seconds = n },
+        "preview_before_download" => if parse_bool(val) is .Some(b) { cfg.preview_before_download = b },
+        "hide_nsfw" => if parse_bool(val) is .Some(b) { cfg.hide_nsfw = b },
+        "hide_linux_isos" => if parse_bool(val) is .Some(b) { cfg.hide_linux_isos = b },
+        "player" => cfg.player = val.clone(),
+        "torrent_interface" => cfg.torrent_interface = val.clone(),
+        "storage_mode" => cfg.storage_mode = val.clone(),
+        "watch_dir" => cfg.watch_dir = val.clone(),
+        "updates" => cfg.updates = val.clone(),
+        "max_seed_ratio" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.max_seed_ratio = f },
+        "max_seed_minutes" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.max_seed_minutes = n },
+        "on_complete" => cfg.on_complete = val.clone(),
+        "quiet_hours" => cfg.quiet_hours = val.clone(),
+        "quiet_down_limit" => cfg.quiet_down_limit = val.clone(),
+        "quiet_up_limit" => cfg.quiet_up_limit = val.clone(),
+        "rss_url" => cfg.rss_url = val.clone(),
+        "rss_include" => cfg.rss_include = val.clone(),
+        "rss_exclude" => cfg.rss_exclude = val.clone(),
+        _ => (),
+    }
+}
+
+priv fn apply_section(mut cfg: Config, section: str, key: str, val: str) {
+    match section {
+        "proxy" => if key == "socks5" { cfg.proxy_socks5 = val.clone() },
+        "organization" => if key == "enabled" {
+            if parse_bool(val) is .Some(b) { cfg.organization.enabled = b }
+        },
+        "ranking" => match key {
+            "seeders" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.seeders = f },
+            "health" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.health = f },
+            "quality" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.quality = f },
+            "trusted" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.trusted = f },
+            "dead_penalty" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.dead_penalty = f },
+            _ => (),
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_bool(s: str) -> Option<bool> {
+    match core.to_ascii_lower(s.trim()) {
+        "true" | "yes" | "on" => .Some(true),
+        "false" | "no" | "off" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == ' ' { n += 1 }
+    n
+}
+
+priv fn strip_yaml_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '\'' && !in_double { in_single = !in_single }
+        else if c == '"' && !in_single { in_double = !in_double }
+        else if c == '#' && !in_single && !in_double {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_scalar(s: str) -> str {
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}

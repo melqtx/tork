@@ -1,0 +1,15 @@
+/// Embedded Web UI, REST API, live Range media streaming, and daemon IPC bridge.
+Package {
+    name: "web"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "config", caps: [.Env, .Fs] }
+        Dep { name: "search" }
+        Dep { name: "fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "stream", caps: [.Clock, .Env, .Fs, .Net, .Process] }
+        Dep { name: "daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

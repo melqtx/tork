@@ -1,0 +1,214 @@
+/// Zero-copy HTTP/1.1 Range media streamer (206 Partial Content via sendfile),
+/// live SRT->WebVTT subtitle responder, and ffmpeg fMP4 remux argument builder.
+namespace stream
+
+/// Formats HTTP/1.1 response headers for either full (`200 OK`) or ranged
+/// (`206 Partial Content`) media delivery.
+pub fn build_media_headers(
+    mime: str,
+    total_size: u64,
+    range: Option<ByteRange>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    match range {
+        .Some(r) => {
+            out.push_str("HTTP/1.1 206 Partial Content\r\n")
+            out.push_str("Content-Type: ${mime}\r\n")
+            out.push_str("Accept-Ranges: bytes\r\n")
+            out.push_str("Content-Range: bytes ${r.start}-${r.end}/${total_size}\r\n")
+            out.push_str("Content-Length: ${r.len()}\r\n")
+        }
+        .None => {
+            out.push_str("HTTP/1.1 200 OK\r\n")
+            out.push_str("Content-Type: ${mime}\r\n")
+            out.push_str("Accept-Ranges: bytes\r\n")
+            out.push_str("Content-Length: ${total_size}\r\n")
+        }
+    }
+    out.push_str("Cache-Control: no-store\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Streams a local video file over `conn` with full HTTP/1.1 Byte-Range support
+/// (`206 Partial Content`, `416 Range Not Satisfiable`) using zero-copy
+/// `std.sys.Net.sendfile`.
+pub fn serve_file_http(
+    conn: std.os.Fd,
+    file_path: str,
+    range_header: str,
+    head_only: bool,
+) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let .Some(st) = (try std.sys.Fs.stat(file_path)).ok() else {
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"))).ok()
+        return false
+    }
+    let total = st.len
+    let mime = mime_type_for_path(file_path)
+
+    let range_opt: Option<ByteRange> = if !range_header.trim().is_empty() {
+        match parse_byte_range(range_header, total) {
+            .Some(r) => .Some(r),
+            .None => {
+                let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */${total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _ = (try std.sys.Net.send(conn, std.bytes.of_str(hdr))).ok()
+                return false
+            }
+        }
+    } else {
+        .None
+    }
+
+    let headers = build_media_headers(mime, total, range_opt)
+    if (try std.sys.Net.send(conn, std.bytes.of_str(headers))).is_err() {
+        return false
+    }
+    if head_only || total == 0 {
+        return true
+    }
+
+    let (offset, remaining): (u64, u64) = match range_opt {
+        .Some(r) => (r.start, r.len()),
+        .None => (0, total),
+    }
+
+    let .Some(file_fd) = (try std.sys.Fs.open(file_path, std.sys.OpenHow.Read)).ok() else {
+        return false
+    }
+    defer { let _ = (try std.sys.Fs.close(move file_fd)).ok() }
+
+    let pos = offset
+    let left = remaining
+    while left > 0 {
+        let sent = (try std.sys.Net.sendfile(conn, file_fd, pos, left)).ok() ?? 0
+        if sent == 0 { break }
+        pos += sent
+        left -= sent
+    }
+    left == 0
+}
+
+/// Serves a local `.srt` or `.vtt` subtitle file as `text/vtt; charset=utf-8`.
+pub fn serve_subtitle_vtt_http(conn: std.os.Fd, sub_path: str) -> bool needs { std.sys.Fs, std.sys.Net } {
+    let .Some(raw) = (try std.sys.Fs.read_text(sub_path)).ok() else {
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))).ok()
+        return false
+    }
+    let vtt = srt_to_vtt(raw)
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nContent-Length: ${vtt.len()}\r\nConnection: close\r\n\r\n"
+    let _ = (try std.sys.Net.send(conn, std.bytes.of_str(hdr))).ok()
+    (try std.sys.Net.send(conn, std.bytes.of_str(vtt))).is_ok()
+}
+
+/// Builds the ffmpeg arguments for fast zero-reencode fragmented-MP4 remuxing
+/// (video copy + AAC stereo audio) so browsers can play MKV/AC3/DTS smoothly.
+pub fn build_ffmpeg_remux_args(input_url_or_path: str) -> Vec<str> {
+    [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-i", input_url_or_path.clone(),
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-ac", "2",
+        "-b:a", "192k",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4",
+        "pipe:1",
+    ]
+}
+
+/// Streams a non-browser-native video container (`.mkv`, `.avi`, `.ts`, etc.)
+/// live as fragmented MP4 (`video/mp4`) over HTTP/1.1 chunked transfer encoding
+/// by piping `ffmpeg` stdout directly to `conn`. Automatically aborts `ffmpeg`
+/// if the client disconnects.
+pub fn serve_remux_http(
+    conn: std.os.Fd,
+    file_path: str,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"))).ok()
+        return false
+    }
+    let .Some(ffmpeg_bin) = find_ffmpeg() else {
+        let msg = "ffmpeg not installed"
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: ${msg.len()}\r\nConnection: close\r\n\r\n${msg}"))).ok()
+        return false
+    }
+
+    let args = build_ffmpeg_remux_args(file_path)
+    let raw_argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1)
+    let bin_b = std.bytes.Bytes.new()
+    bin_b.push_str(ffmpeg_bin)
+    raw_argv.push(move bin_b)
+    for a in args {
+        let ab = std.bytes.Bytes.new()
+        ab.push_str(a)
+        raw_argv.push(move ab)
+    }
+
+    let raw_cmd = std.sys.RawCommand { argv: move raw_argv, cwd: "" }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let .Some(child) = (try std.sys.spawn_stdout_raw(raw_cmd, opts)).ok() else {
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))).ok()
+        return false
+    }
+
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    if (try std.sys.Net.send(conn, std.bytes.of_str(hdr))).is_err() {
+        std.sys.ReadPipeChild.abort(move child)
+        return false
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let ok = true
+    loop {
+        buf.clear()
+        let n = (try child.read_some(mut buf)).ok() ?? 0
+        if n == 0 { break }
+        let chunk_hdr = "${format_hex_u64(n)}\r\n"
+        if (try std.sys.Net.send(conn, std.bytes.of_str(chunk_hdr))).is_err() {
+            ok = false
+            break
+        }
+        if (try std.sys.Net.send(conn, buf.view_of())).is_err() {
+            ok = false
+            break
+        }
+        if (try std.sys.Net.send(conn, std.bytes.of_str("\r\n"))).is_err() {
+            ok = false
+            break
+        }
+    }
+    if ok {
+        let _ = (try std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))).ok()
+        let _ = (try std.sys.ReadPipeChild.close(move child)).ok()
+    } else {
+        std.sys.ReadPipeChild.abort(move child)
+    }
+    ok
+}
+
+/// Formats `n` as lowercase hexadecimal without a `0x` prefix (for HTTP chunk sizes).
+pub fn format_hex_u64(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0 {
+        let d = (v & 15).to_u8()
+        digits.push(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+        v = v >> 4
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+    (try out.to_str()).ok() ?? "0"
+}

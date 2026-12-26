@@ -1,0 +1,169 @@
+namespace web
+
+test "verify_token checks constant-time equality and allows empty token on loopback" {
+    assert(verify_token("", ""))
+    assert(verify_token("", "anything"))
+    assert(verify_token("secret123", "secret123"))
+    assert(!verify_token("secret123", "secret124"))
+    assert(!verify_token("secret123", "short"))
+}
+
+test "query_param decodes percent-encoded search queries" {
+    assert(query_param("q=ubuntu%2024.04&n=10", "q") == .Some("ubuntu 24.04"))
+    assert(query_param("q=hello+world", "q") == .Some("hello world"))
+    assert(query_param("a=1&b=2", "missing") is .None)
+}
+
+test "is_path_within blocks directory traversal outside download_dir" {
+    assert(is_path_within("/dl/tork", "/dl/tork/movies/film.mp4"))
+    assert(!is_path_within("/dl/tork", "/dl/tork"))
+    assert(!is_path_within("/dl/tork", "/dl/tork/../etc/passwd"))
+    assert(!is_path_within("/dl/tork", "/dl/tork2/film.mp4"))
+    assert(!is_path_within("/dl/tork", "/etc/passwd"))
+}
+
+test "Handler serves index, guards LAN token, and handles status/add/limits" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig {}) } {
+            std.sys.Fs.make_dir_all("/tork")?
+            let cfg = config.Config.default("/tork")
+            let h = Handler {
+                version: "0.7.0-blood",
+                ui_html: "<html>tork</html>",
+                token: "tok123",
+                config: cfg,
+            }
+
+            // Unauthenticated /api/status must return 401.
+            let tx = std.bytes.Bytes.new()
+            h.dispatch(HttpRequest { method: "GET", path: "/api/status" }, mut tx)
+            let resp1 = tx.to_str()?
+            assert(resp1.starts_with("HTTP/1.1 401"))
+
+            // Authenticated /api/add queues entry into MemFs state.json.
+            tx.clear()
+            h.dispatch(
+                HttpRequest {
+                    method: "POST",
+                    path: "/api/add",
+                    auth_header: "Bearer tok123",
+                    body: "{\"target\":\"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"title\":\"Ubuntu\"}",
+                },
+                mut tx,
+            )
+            let resp2 = tx.to_str()?
+            assert(resp2.starts_with("HTTP/1.1 200"))
+
+            // Authenticated /api/status returns the queued download.
+            tx.clear()
+            h.dispatch(HttpRequest { method: "GET", path: "/api/status", query: "token=tok123" }, mut tx)
+            let resp3 = tx.to_str()?
+            assert(resp3.starts_with("HTTP/1.1 200"))
+            assert(resp3.contains("Ubuntu"))
+
+            // Authenticated /api/limits returns 200.
+            tx.clear()
+            h.dispatch(
+                HttpRequest {
+                    method: "POST",
+                    path: "/api/limits",
+                    auth_header: "Bearer tok123",
+                    body: "{\"down\":\"10MB\",\"up\":\"2MB\"}",
+                },
+                mut tx,
+            )
+            assert(tx.to_str()?.starts_with("HTTP/1.1 200"))
+
+            // Continue Watching GET/POST round-trip.
+            tx.clear()
+            h.dispatch(
+                HttpRequest {
+                    method: "POST",
+                    path: "/api/watch",
+                    auth_header: "Bearer tok123",
+                    body: "{\"key\":\"/dl/film.mp4\",\"title\":\"Film\",\"path\":\"/dl/film.mp4\",\"position_secs\":320,\"duration_secs\":5400}",
+                },
+                mut tx,
+            )
+            assert(tx.to_str()?.starts_with("HTTP/1.1 200"))
+            assert(tx.to_str()?.contains("320"))
+
+            tx.clear()
+            h.dispatch(HttpRequest { method: "GET", path: "/api/watch", auth_header: "Bearer tok123" }, mut tx)
+            assert(tx.to_str()?.contains("Film"))
+
+            // Embedded UI HTML is baked in and complete.
+            assert(EMBEDDED_UI_HTML.contains("Continue Watching"))
+            assert(EMBEDDED_UI_HTML.contains("piece-bar"))
+        }
+    }
+}
+
+test "qBittorrent v2 API shim supports login, version, add, info, pause, and categories" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig {}) } {
+            std.sys.Fs.make_dir_all("/tork")?
+            let cfg = config.Config.default("/tork")
+            let h = Handler {
+                version: "0.7.0-blood",
+                ui_html: "<html>tork</html>",
+                token: "arrpass",
+                config: cfg,
+            }
+
+            // Login with password issues token-bound SID cookie.
+            let tx = std.bytes.Bytes.new()
+            h.dispatch(HttpRequest { method: "POST", path: "/api/v2/auth/login", body: "username=admin&password=arrpass" }, mut tx)
+            let login_resp = tx.to_str()?
+            assert(login_resp.contains("SID=arrpass"))
+            assert(login_resp.ends_with("Ok."))
+
+            // Forged static cookie MUST be rejected with 403 Forbidden.
+            tx.clear()
+            h.dispatch(HttpRequest { method: "GET", path: "/api/v2/app/version", cookie_header: "SID=tork-blood" }, mut tx)
+            assert(tx.to_str()?.starts_with("HTTP/1.1 403"))
+
+            // Version & WebAPI version with valid token-bound SID cookie.
+            tx.clear()
+            h.dispatch(HttpRequest { method: "GET", path: "/api/v2/app/version", cookie_header: "SID=arrpass" }, mut tx)
+            assert(tx.to_str()?.ends_with("v4.6.5"))
+
+            tx.clear()
+            h.dispatch(HttpRequest { method: "GET", path: "/api/v2/app/webapiVersion", cookie_header: "SID=arrpass" }, mut tx)
+            assert(tx.to_str()?.ends_with("2.9.3"))
+
+            // Add magnet via form-urlencoded body.
+            tx.clear()
+            h.dispatch(
+                HttpRequest {
+                    method: "POST",
+                    path: "/api/v2/torrents/add",
+                    cookie_header: "SID=arrpass",
+                    body: "urls=magnet%3A%3Fxt%3Durn%3Abtih%3A1111111111111111111111111111111111111111%26dn%3DMovie.2026&category=movies",
+                },
+                mut tx,
+            )
+            assert(tx.to_str()?.ends_with("Ok."))
+
+            // Query torrents/info filtered by category.
+            tx.clear()
+            h.dispatch(
+                HttpRequest {
+                    method: "GET",
+                    path: "/api/v2/torrents/info",
+                    query: "category=movies",
+                    cookie_header: "SID=arrpass",
+                },
+                mut tx,
+            )
+            let info_resp = tx.to_str()?
+            assert(info_resp.contains("1111111111111111111111111111111111111111"))
+            assert(info_resp.contains("Movie.2026"))
+
+            // Categories endpoint returns standard media categories.
+            tx.clear()
+            h.dispatch(HttpRequest { method: "GET", path: "/api/v2/torrents/categories", cookie_header: "SID=arrpass" }, mut tx)
+            assert(tx.to_str()?.contains("\"movies\""))
+        }
+    }
+}

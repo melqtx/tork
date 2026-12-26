@@ -1,0 +1,655 @@
+/// Native Blood concurrent HTTP/1.1 Web UI, REST API, qBittorrent v2 API shim,
+/// Continue Watching tracker, and zero-copy Range media server.
+/// Bridges transparently to a running `tork-blood` daemon via UNIX-socket IPC
+/// when available, falling back cleanly to `~/.tork/state.json`.
+namespace web
+
+pub const DEFAULT_PORT: u16 = 47919
+pub const LOOPBACK_IPV4: u32 = 0x7F000001
+pub const ANY_IPV4: u32 = 0x00000000
+const HTTP_WORKERS: u64 = 16
+
+@derive(std.Json)
+pub struct TransferJson {
+    pub magnet: str
+    pub name: str
+    pub info_hash: str = ""
+    pub state: str = "queued"
+    pub paused: bool = false
+    pub done: bool = false
+    pub download_dir: str = ""
+    pub data_path: str = ""
+    pub bytes_completed: i64 = 0
+    pub length: i64 = 0
+    pub down_rate: u64 = 0
+    pub up_rate: u64 = 0
+    pub peers: u64 = 0
+    pub piece_bar: Vec<u8> = []
+    pub peers_list: Vec<daemon.IpcPeer> = []
+}
+
+@derive(std.Json)
+pub struct StatusPayload {
+    pub running: bool
+    pub version: str
+    pub download_dir: str
+    pub updates_mode: str
+    pub daemon_live: bool = false
+    pub down_limit: i64 = 0
+    pub up_limit: i64 = 0
+    pub downloads: Vec<TransferJson>
+}
+
+@derive(std.Json)
+pub struct SearchHitJson {
+    pub title: str
+    pub info_hash: str
+    pub magnet: str
+    pub size: u64
+    pub seeders: i64
+    pub leechers: i64
+    pub provider: str
+    pub category: str
+    pub trusted: bool
+    pub score: f64
+}
+
+@derive(std.Json)
+pub struct SearchPayload {
+    pub query: str
+    pub cached: bool
+    pub results: Vec<SearchHitJson>
+}
+
+@derive(std.Json)
+pub struct AddReq {
+    pub target: str = ""
+    pub title: str = ""
+    pub category: str = ""
+}
+
+@derive(std.Json)
+pub struct ActionReq {
+    pub magnet: str = ""
+    pub hash: str = ""
+}
+
+@derive(std.Json)
+pub struct LimitsReq {
+    pub down: str = ""
+    pub up: str = ""
+}
+
+@derive(std.Json)
+pub struct PlayerReq {
+    pub path: str = ""
+    pub title: str = ""
+}
+
+@derive(std.Json)
+pub struct WatchProgressReq {
+    pub key: str = ""
+    pub title: str = ""
+    pub path: str = ""
+    pub position_secs: u64 = 0
+    pub duration_secs: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PeersPayload {
+    pub daemon_live: bool
+    pub transfers: Vec<daemon.IpcTransfer>
+}
+
+@derive(std.Json)
+pub struct FilePrioReq {
+    pub hash: str = ""
+    pub index: i64 = -1
+    pub priority: i64 = 4
+}
+
+@derive(std.Json)
+pub struct FilesPayload {
+    pub ok: bool
+    pub files: Vec<daemon.IpcFile>
+}
+
+@derive(std.Json)
+pub struct OkPayload {
+    pub ok: bool
+    pub message: str
+}
+
+/// Constant-time token comparison for `--lan` API protection.
+pub fn verify_token(expected: str, got: str) -> bool {
+    if expected.is_empty() { return true }
+    if expected.len() != got.len() { return false }
+    let diff: u8 = 0
+    for i in 0..expected.len() {
+        diff = diff | (expected.byte(i) ^ got.byte(i))
+    }
+    diff == 0
+}
+
+/// Extracts a single query parameter from a raw query string (`a=1&q=ubuntu%2024`).
+pub fn query_param(raw_query: str, name: str) -> Option<str> {
+    if raw_query.is_empty() { return .None }
+    for part in raw_query.split("&") {
+        if core.split_once(part, "=") is .Some(pair) {
+            if pair.0 == name {
+                return .Some(core.percent_decode_query(pair.1))
+            }
+        }
+    }
+    .None
+}
+
+/// Generates a random 32-hex session token for `--lan` mode.
+pub fn generate_lan_token() -> str needs { std.sys.Random } {
+    let raw = (try std.sys.Random.bytes(16u64)).ok() ?? []
+    if raw.len() < 16 { return "tork-lan-token" }
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16u64 {
+        let b = raw[i]
+        out.push_byte(hex_char(b >> 4))
+        out.push_byte(hex_char(b & 0x0F))
+    }
+    (try out.to_str()).ok() ?? "tork-lan-token"
+}
+
+/// Loads the natural minimal Blood Web UI (`pkg/web/ui.html` when developing in
+/// the repo, otherwise the full embedded UI baked directly into the binary).
+pub fn load_ui_html() -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text("pkg/web/ui.html")).ok() is .Some(html) {
+        return html
+    }
+    EMBEDDED_UI_HTML.clone()
+}
+
+/// Verifies `candidate` lies strictly within `root` (preventing path traversal
+/// on `/api/media/video` and `/api/media/sub`).
+pub fn is_path_within(root: str, candidate: str) -> bool {
+    if root.is_empty() || candidate.is_empty() { return false }
+    if candidate.contains("..") { return false }
+    let norm_root = std.path.normalize(root)
+    let norm_cand = std.path.normalize(candidate)
+    if norm_cand == norm_root { return false }
+    let prefix = if norm_root.ends_with("/") { norm_root } else { "${norm_root}/" }
+    norm_cand.starts_with(prefix)
+}
+
+/// Parsed HTTP/1.1 request passed into `Handler.dispatch`.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: str = ""
+    pub auth_header: str = ""
+    pub cookie_header: str = ""
+    pub range_header: str = ""
+    pub body: str = ""
+}
+
+/// Stateful HTTP handler backing `tork-blood web`.
+pub struct Handler {
+    pub version: str
+    pub ui_html: str
+    pub token: str
+    pub config: config.Config
+}
+
+/// Checks whether a request is authorized when `--lan` token mode is active.
+pub fn Handler.is_authorized(h: Handler, req: HttpRequest) -> bool {
+    if !req.path.starts_with("/api/") || h.token.is_empty() { return true }
+    let q_tok = query_param(req.query, "token") ?? ""
+    let bearer = if req.auth_header.starts_with("Bearer ") {
+        req.auth_header[7..req.auth_header.len()].trim()
+    } else {
+        ""
+    }
+    verify_token(h.token, q_tok) || verify_token(h.token, bearer)
+}
+
+/// Dispatches one JSON/HTML/qBittorrent HTTP request into a raw HTTP/1.1 response.
+pub fn Handler.dispatch(
+    h: Handler,
+    req: HttpRequest,
+    mut tx: std.bytes.Bytes,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, http.Client } {
+    if req.path.starts_with("/api/v2/") {
+        let _ = h.dispatch_qb(req, mut tx)
+        return
+    }
+
+    if !h.is_authorized(req) {
+        write_json_response(mut tx, 401, "Unauthorized", std.json.encode(OkPayload { ok: false, message: "unauthorized" }))
+        return
+    }
+
+    if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
+        write_raw_response(mut tx, 200, "OK", "text/html; charset=utf-8", h.ui_html)
+        return
+    }
+
+    let sock = daemon.ipc_socket_path(h.config.dir)
+
+    if req.method == "GET" && req.path == "/api/status" {
+        if daemon.ipc_call(sock, daemon.IpcRequest { op: "status" }) is .Some(ipc) {
+            if ipc.ok {
+                let entries: Vec<TransferJson> = Vec.with_capacity(ipc.transfers.len())
+                for t in ipc.transfers {
+                    entries.push(TransferJson {
+                        magnet: t.magnet.clone(),
+                        name: t.name.clone(),
+                        info_hash: t.info_hash.clone(),
+                        state: t.state.clone(),
+                        paused: t.paused,
+                        done: t.state == "done" || t.state == "seeding",
+                        download_dir: t.save_path.clone(),
+                        data_path: std.path.join(t.save_path, t.name),
+                        bytes_completed: t.total_done.to_i64(),
+                        length: t.total_wanted.to_i64(),
+                        down_rate: t.download_rate,
+                        up_rate: t.upload_rate,
+                        peers: t.peers.to_u64(),
+                        piece_bar: t.piece_bar.clone(),
+                        peers_list: t.peers_list.clone(),
+                    })
+                }
+                let payload = StatusPayload {
+                    running: true,
+                    version: h.version.clone(),
+                    download_dir: h.config.download_dir.clone(),
+                    updates_mode: h.config.updates_mode(),
+                    daemon_live: true,
+                    down_limit: ipc.down_limit,
+                    up_limit: ipc.up_limit,
+                    downloads: move entries,
+                }
+                write_json_response(mut tx, 200, "OK", std.json.encode(payload))
+                return
+            }
+        }
+        let st = (try config.State.load(h.config.state_path())).ok() ?? config.State.new()
+        let entries: Vec<TransferJson> = Vec.with_capacity(st.entries.len())
+        for e in st.entries {
+            entries.push(TransferJson {
+                magnet: e.magnet.clone(),
+                name: e.name.clone(),
+                state: if e.done { "done" } else if e.paused { "paused" } else { "queued" },
+                paused: e.paused,
+                done: e.done,
+                download_dir: e.download_dir.clone(),
+                data_path: e.data_path.clone(),
+                bytes_completed: e.bytes_completed,
+                length: e.length,
+            })
+        }
+        let payload = StatusPayload {
+            running: true,
+            version: h.version.clone(),
+            download_dir: h.config.download_dir.clone(),
+            updates_mode: h.config.updates_mode(),
+            downloads: move entries,
+        }
+        write_json_response(mut tx, 200, "OK", std.json.encode(payload))
+        return
+    }
+
+    if req.method == "GET" && req.path == "/api/peers" {
+        if daemon.ipc_call(sock, daemon.IpcRequest { op: "status" }) is .Some(ipc) {
+            if ipc.ok {
+                write_json_response(mut tx, 200, "OK", std.json.encode(PeersPayload { daemon_live: true, transfers: ipc.transfers }))
+                return
+            }
+        }
+        write_json_response(mut tx, 200, "OK", std.json.encode(PeersPayload { daemon_live: false, transfers: [] }))
+        return
+    }
+
+    if req.method == "GET" && req.path == "/api/files" {
+        let hash = (query_param(req.query, "hash") ?? "").trim()
+        if daemon.ipc_call(sock, daemon.IpcRequest { op: "files", hash }) is .Some(ipc) {
+            write_json_response(mut tx, 200, "OK", std.json.encode(FilesPayload { ok: ipc.ok, files: ipc.files }))
+            return
+        }
+        write_json_response(mut tx, 200, "OK", std.json.encode(FilesPayload { ok: false, files: [] }))
+        return
+    }
+
+    if req.method == "POST" && req.path == "/api/files" {
+        let body_req = (try std.json.decode<FilePrioReq>(req.body)).ok() ?? FilePrioReq {}
+        if body_req.hash.trim().is_empty() || body_req.index < 0 {
+            write_json_response(mut tx, 400, "Bad Request", std.json.encode(OkPayload { ok: false, message: "missing hash or index" }))
+            return
+        }
+        let ok = match daemon.ipc_call(sock, daemon.IpcRequest {
+            op: "set_file",
+            hash: body_req.hash.trim(),
+            file_index: body_req.index,
+            file_priority: body_req.priority,
+        }) {
+            .Some(ipc) => ipc.ok,
+            .None => false,
+        }
+        write_json_response(mut tx, 200, "OK", std.json.encode(OkPayload { ok, message: if ok { "file priority updated" } else { "daemon unavailable" } }))
+        return
+    }
+
+    if req.method == "GET" && req.path == "/api/watch" {
+        let hist = config.load_watch_history(h.config.dir)
+        write_json_response(mut tx, 200, "OK", std.json.encode(hist))
+        return
+    }
+
+    if req.method == "POST" && req.path == "/api/watch" {
+        let body_req = (try std.json.decode<WatchProgressReq>(req.body)).ok() ?? WatchProgressReq {}
+        let path = body_req.path.trim()
+        let key = if !body_req.key.trim().is_empty() { body_req.key.trim() } else { path.clone() }
+        if key.is_empty() {
+            write_json_response(mut tx, 400, "Bad Request", std.json.encode(OkPayload { ok: false, message: "missing key" }))
+            return
+        }
+        let now_sec = std.time.wall_ns() / 1_000_000_000
+        let updated = config.record_watch_progress(
+            h.config.dir,
+            config.WatchEntry {
+                key,
+                title: if !body_req.title.trim().is_empty() { body_req.title.trim() } else { path.clone() },
+                path,
+                position_secs: body_req.position_secs,
+                duration_secs: body_req.duration_secs,
+                updated_at: now_sec,
+            },
+        )
+        write_json_response(mut tx, 200, "OK", std.json.encode(updated))
+        return
+    }
+
+    if req.method == "GET" && req.path == "/api/search" {
+        let q = (query_param(req.query, "q") ?? "").trim()
+        let fresh = (query_param(req.query, "fresh") ?? "") == "1"
+        if q.is_empty() {
+            write_json_response(mut tx, 200, "OK", std.json.encode(SearchPayload { query: "", cached: false, results: [] }))
+            return
+        }
+        let summary = fetch.search_cached(h.config.dir, q, h.config.ranking, fresh)
+        let is_cached = summary.outcomes.len() == 1 && summary.outcomes[0].provider == "cache"
+        let hits: Vec<SearchHitJson> = Vec.with_capacity(summary.results.len())
+        for s in summary.results {
+            hits.push(SearchHitJson {
+                title: s.result.title.clone(),
+                info_hash: s.result.info_hash.clone(),
+                magnet: s.result.magnet.clone(),
+                size: s.result.size,
+                seeders: s.result.seeders,
+                leechers: s.result.leechers,
+                provider: s.result.provider.clone(),
+                category: s.result.category.clone(),
+                trusted: s.result.trusted,
+                score: s.score,
+            })
+        }
+        write_json_response(mut tx, 200, "OK", std.json.encode(SearchPayload { query: q, cached: is_cached, results: move hits }))
+        return
+    }
+
+    if req.method == "POST" && (req.path == "/api/add" || req.path == "/api/play") {
+        let body_req = (try std.json.decode<AddReq>(req.body)).ok() ?? AddReq {}
+        let target = body_req.target.trim()
+        if target.is_empty() {
+            write_json_response(mut tx, 400, "Bad Request", std.json.encode(OkPayload { ok: false, message: "missing target" }))
+            return
+        }
+        let classified = core.classify_input(target)
+        let name = if !body_req.title.trim().is_empty() { body_req.title.trim() } else if !classified.name.is_empty() { classified.name } else { target }
+        let op = if req.path == "/api/play" { "play" } else { "add" }
+        let _ = daemon.ipc_call(sock, daemon.IpcRequest {
+            op,
+            target: classified.value.clone(),
+            title: name.clone(),
+            category: body_req.category.trim(),
+        })
+        let st = (try config.State.load(h.config.state_path())).ok() ?? config.State.new()
+        st.upsert(config.StateEntry {
+            magnet: classified.value,
+            name,
+            category: body_req.category.trim(),
+            download_dir: h.config.download_dir.clone(),
+        })
+        let _ = (try st.save(h.config.state_path())).ok()
+        let msg = if req.path == "/api/play" { "prioritized for streaming" } else { "queued" }
+        write_json_response(mut tx, 200, "OK", std.json.encode(OkPayload { ok: true, message: msg }))
+        return
+    }
+
+    if req.method == "POST" && req.path == "/api/limits" {
+        let body_req = (try std.json.decode<LimitsReq>(req.body)).ok() ?? LimitsReq {}
+        let dl: i64 = match core.parse_byte_size(body_req.down) { .Some(v) => v.to_i64(), .None => -1 }
+        let ul: i64 = match core.parse_byte_size(body_req.up) { .Some(v) => v.to_i64(), .None => -1 }
+        let _ = daemon.ipc_call(sock, daemon.IpcRequest { op: "limits", down_limit: dl, up_limit: ul })
+        write_json_response(mut tx, 200, "OK", std.json.encode(OkPayload { ok: true, message: "limits updated" }))
+        return
+    }
+
+    if req.method == "POST" && req.path == "/api/open-player" {
+        let body_req = (try std.json.decode<PlayerReq>(req.body)).ok() ?? PlayerReq {}
+        let path = body_req.path.trim()
+        if !is_path_within(h.config.download_dir, path) {
+            write_json_response(mut tx, 403, "Forbidden", std.json.encode(OkPayload { ok: false, message: "path outside download_dir" }))
+            return
+        }
+        match stream.launch_player(h.config.player, stream.PlayTarget { stream_url: path, title: body_req.title }) {
+            .Some(player) => write_json_response(mut tx, 200, "OK", std.json.encode(OkPayload { ok: true, message: "launched $player" })),
+            .None => write_json_response(mut tx, 404, "Not Found", std.json.encode(OkPayload { ok: false, message: "no local player found" })),
+        }
+        return
+    }
+
+    if req.method == "POST" && (req.path == "/api/pause" || req.path == "/api/resume" || req.path == "/api/remove") {
+        let body_req = (try std.json.decode<ActionReq>(req.body)).ok() ?? ActionReq {}
+        let key = if !body_req.magnet.trim().is_empty() { body_req.magnet.trim() } else { req.body }
+        let key = if !body_req.hash.trim().is_empty() && body_req.magnet.trim().is_empty() { body_req.hash.trim() } else { key }
+        let op = if req.path == "/api/remove" { "remove" } else if req.path == "/api/pause" { "pause" } else { "resume" }
+        let _ = daemon.ipc_call(sock, daemon.IpcRequest { op, hash: key.clone(), target: key.clone() })
+
+        let st = (try config.State.load(h.config.state_path())).ok() ?? config.State.new()
+        if req.path == "/api/remove" {
+            let _ = st.remove(key)
+        } else {
+            let paused = req.path == "/api/pause"
+            for i in 0..st.entries.len() {
+                if st.entries[i].magnet == key || st.entries[i].magnet.contains(key) {
+                    st.entries[i].paused = paused
+                }
+            }
+        }
+        let _ = (try st.save(h.config.state_path())).ok()
+        write_json_response(mut tx, 200, "OK", std.json.encode(OkPayload { ok: true, message: "updated" }))
+        return
+    }
+
+    write_json_response(mut tx, 404, "Not Found", std.json.encode(OkPayload { ok: false, message: "not found" }))
+}
+
+/// Runs a concurrent HTTP/1.1 server using a bounded 16-worker structured task
+/// pool (`std.tasks.Tasks` + `std.sync.Channel<std.os.Fd>`) so long-lived
+/// zero-copy video streams never stall search, status, or qBittorrent API calls.
+pub fn Handler.serve(
+    h: Handler,
+    port: u16,
+    lan: bool,
+    display_host: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, http.Client } fails { std.sys.IoError } {
+    let ip = if lan { std.sys.Ipv4Addr.UNSPECIFIED } else { std.sys.Ipv4Addr.LOCALHOST }
+    let addr = std.sys.SocketAddr.v4(ip, port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? port
+
+    let host_label = if !display_host.trim().is_empty() {
+        display_host.trim()
+    } else if lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    }
+    let url = if h.token.is_empty() {
+        "http://${host_label}:${bound_port}"
+    } else {
+        "http://${host_label}:${bound_port}/?token=${h.token}"
+    }
+    let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("tork web listening on ${url}\n"))).ok()
+    if lan {
+        if (try core.render_qr(url)).ok() is .Some(qr) {
+            let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("\n${qr}\n\nScan from your phone on the same Wi-Fi.\n"))).ok()
+        }
+    }
+    let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("Press Ctrl+C to stop.\n"))).ok()
+
+    let ch = std.sync.Channel.new<std.os.Fd>(64)
+    defer std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+
+    scope {
+        let workers = Vec.new_linear()
+        for _ in 0..HTTP_WORKERS {
+            workers.push_linear(fork { serve_worker(h, ch) })
+        }
+
+        loop {
+            let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+            match ch.send(move conn) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+            }
+        }
+
+        std.sync.Channel.close(ch)
+        workers.drain_with { move t => t.join_ok() }
+    }
+}
+
+priv fn serve_worker(
+    h: Handler,
+    ch: std.sync.Channel<std.os.Fd>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, http.Client } {
+    loop {
+        let conn = try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        h.handle_conn(move conn)
+    }
+}
+
+priv fn Handler.handle_conn(
+    h: Handler,
+    move conn: std.os.Fd,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, http.Client } {
+    defer std.sys.Net.close_quiet(move conn)
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    let header_end: Option<u64> = .None
+    // Read until we have the full HTTP header block (`\r\n\r\n`).
+    while rx.len() < 65536 {
+        let n = (try std.sys.Net.recv_upto(conn, mut rx, 16384)).ok() ?? 0
+        if n == 0 { break }
+        if (try rx.to_str()).ok() is .Some(s) {
+            if (try s.find("\r\n\r\n")).ok() is .Some(pos) {
+                header_end = .Some(pos)
+                break
+            }
+        }
+    }
+    if rx.is_empty() { return }
+    let raw = (try rx.to_str()).ok() ?? ""
+    let split_at = header_end ?? raw.len()
+    let head_block = raw[0..split_at].clone()
+    let lines = head_block.split("\r\n")
+    if lines.is_empty() { return }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2 { return }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let (path, query) = match core.split_once(target, "?") {
+        .Some(pair) => (pair.0, pair.1),
+        .None => (target, ""),
+    }
+    let auth_header = ""
+    let cookie_header = ""
+    let range_header = ""
+    let content_length: u64 = 0
+    for i in 1..lines.len() {
+        if core.split_once(lines[i], ":") is .Some(pair) {
+            let k = core.to_ascii_lower(pair.0.trim())
+            if k == "authorization" { auth_header = pair.1.trim() }
+            else if k == "cookie" { cookie_header = pair.1.trim() }
+            else if k == "range" { range_header = pair.1.trim() }
+            else if k == "content-length" {
+                content_length = (try std.num.parse_u64(pair.1.trim())).ok() ?? 0
+            }
+        }
+    }
+
+    // If the client split headers and body across TCP packets, finish reading `Content-Length`.
+    let body_start = if split_at + 4 <= raw.len() { split_at + 4 } else { raw.len() }
+    let max_body: u64 = 1024 * 1024
+    let want_total = body_start + (if content_length > max_body { max_body } else { content_length })
+    while rx.len() < want_total {
+        let need = want_total - rx.len()
+        let chunk = if need > 16384 { 16384 } else { need }
+        let n = (try std.sys.Net.recv_upto(conn, mut rx, chunk)).ok() ?? 0
+        if n == 0 { break }
+    }
+    let full_raw = (try rx.to_str()).ok() ?? raw
+    let body = if body_start < full_raw.len() {
+        full_raw[body_start..full_raw.len()].clone()
+    } else {
+        ""
+    }
+
+    let req = HttpRequest { method, path, query, auth_header, cookie_header, range_header, body }
+
+    // Zero-copy Range video, live ffmpeg fMP4 remux, & WebVTT subtitle streaming.
+    if (req.method == "GET" || req.method == "HEAD") && (req.path == "/api/media/video" || req.path == "/api/media/sub" || req.path == "/api/media/remux") {
+        if !h.is_authorized(req) {
+            let tx = std.bytes.Bytes.new()
+            write_json_response(mut tx, 401, "Unauthorized", std.json.encode(OkPayload { ok: false, message: "unauthorized" }))
+            let _ = (try std.sys.Net.send(conn, tx.view_of())).ok()
+            return
+        }
+        let media_path = (query_param(req.query, "path") ?? "").trim()
+        if !is_path_within(h.config.download_dir, media_path) {
+            let tx = std.bytes.Bytes.new()
+            write_json_response(mut tx, 403, "Forbidden", std.json.encode(OkPayload { ok: false, message: "path outside download_dir" }))
+            let _ = (try std.sys.Net.send(conn, tx.view_of())).ok()
+            return
+        }
+        if req.path == "/api/media/sub" {
+            let _ = stream.serve_subtitle_vtt_http(conn, media_path)
+        } else if req.path == "/api/media/remux" {
+            let _ = stream.serve_remux_http(conn, media_path)
+        } else {
+            let _ = stream.serve_file_http(conn, media_path, req.range_header, req.method == "HEAD")
+        }
+        return
+    }
+
+    let tx = std.bytes.Bytes.with_capacity(4096)
+    h.dispatch(req, mut tx)
+    let _ = (try std.sys.Net.send(conn, tx.view_of())).ok()
+}
+
+priv fn write_json_response(mut tx: std.bytes.Bytes, status: u16, reason: str, body: str) {
+    write_raw_response(mut tx, status, reason, "application/json; charset=utf-8", body)
+}
+
+priv fn write_raw_response(mut tx: std.bytes.Bytes, status: u16, reason: str, content_type: str, body: str) {
+    tx.push_str("HTTP/1.1 ${status} ${reason}\r\n")
+    tx.push_str("Content-Type: ${content_type}\r\n")
+    tx.push_str("Content-Length: ${body.len()}\r\n")
+    tx.push_str("Connection: close\r\n")
+    tx.push_str("\r\n")
+    tx.push_str(body)
+}
+
+priv fn hex_char(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}

@@ -1,0 +1,247 @@
+namespace daemon
+
+test "sha256_hex matches standard NIST vectors and parse_sha256_file extracts digest" {
+    assert(sha256_hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert(sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  *tork-darwin-arm64.tar.gz\n"
+    assert(parse_sha256_file(content, "tork-darwin-arm64.tar.gz") == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+}
+
+test "detect_managed_install identifies Homebrew and Nix stores" {
+    assert(detect_managed_install("/opt/homebrew/Cellar/tork/0.6.1/bin/tork") is .Some(_))
+    assert(detect_managed_install("/nix/store/123-tork/bin/tork") is .Some(_))
+    assert(detect_managed_install("/Users/alice/.local/bin/tork") is .None)
+}
+
+test "scan_watch_dir queues torrent and magnet files and renames to .added" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/watch")?
+        std.sys.write_text("/watch/ubuntu.magnet", "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")?
+        std.sys.write_text("/watch/debian.torrent", "d8:announce0:e")?
+
+        let hits = scan_watch_dir("/watch")
+        assert(hits.len() == 2)
+        assert(std.sys.Fs.exists("/watch/ubuntu.magnet.added")?)
+        assert(std.sys.Fs.exists("/watch/debian.torrent.added")?)
+
+        // Second scan must find zero new items.
+        assert(scan_watch_dir("/watch").is_empty())
+    }
+}
+
+test "match_rss_items filters include/exclude and deduplicates seen items" {
+    let items: Vec<fetch.FeedItem> = [
+        fetch.FeedItem {
+            title: "Ubuntu 24.04 Desktop amd64",
+            guid: "g1",
+            link: "",
+            magnet: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+            info_hash: "1111111111111111111111111111111111111111",
+            size: 1000,
+            seeders: 50,
+            leechers: 2,
+            trusted: true,
+        },
+        fetch.FeedItem {
+            title: "Ubuntu 24.04 Desktop beta daily",
+            guid: "g2",
+            link: "",
+            magnet: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+            info_hash: "2222222222222222222222222222222222222222",
+            size: 1000,
+            seeders: 10,
+            leechers: 1,
+            trusted: false,
+        },
+    ]
+    let seen: Set<str> = Set.new()
+    let inc: Vec<str> = ["ubuntu", "desktop"]
+    let exc: Vec<str> = ["beta", "daily"]
+    let matched = match_rss_items(items, inc, exc, "linux", mut seen)
+    assert(matched.len() == 1)
+    assert(matched[0].category == "linux")
+    assert(match_rss_items(items, inc, exc, "linux", mut seen).is_empty())
+}
+
+test "backup_state and update cache persist in MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/state.json", "{\"entries\":[]}\n")?
+        let bak = backup_state("/cfg", "v0.6.1")
+        assert(bak == .Some("/cfg/state.before-0.6.1.bak"))
+        assert(std.sys.Fs.exists("/cfg/state.before-0.6.1.bak")?)
+
+        let c = UpdateCache { latest: "v0.7.0", checked_at: 999 }
+        assert(write_update_cache("/cfg", c))
+        let loaded = read_update_cache("/cfg")
+        assert(loaded.latest == "v0.7.0")
+        assert(loaded.checked_at == 999)
+    }
+}
+
+test "unix socket IPC round-trips JSON requests and responses cleanly" {
+    provide { std.sys.Host } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move client_fd)
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let req = IpcRequest { op: "status" }
+        let payload = "${std.json.encode(req)}\n"
+        std.sys.Net.send(client_fd, std.bytes.of_str(payload))?
+        std.sys.Net.shutdown_write(client_fd)?
+
+        let got_req = ipc_read_request(server_fd)
+        assert(got_req == .Some(IpcRequest { op: "status" }))
+
+        let resp = IpcResponse {
+            ok: true,
+            message: "running",
+            pid: 4242,
+            version: "0.7.0-blood",
+        }
+        assert(ipc_write_response(server_fd, resp))
+
+        let rx = std.bytes.Bytes.with_capacity(512)
+        loop {
+            let n = (try std.sys.Net.recv_upto(client_fd, mut rx, 4096)).ok() ?? 0
+            if n == 0 { break }
+        }
+        let decoded = std.json.decode<IpcResponse>(rx.to_str()?.trim())?
+        assert(decoded.ok)
+        assert(decoded.pid == 4242)
+        assert(decoded.version == "0.7.0-blood")
+    }
+}
+
+test "unix socket IPC transfers >20 KiB responses without truncation on non-blocking accepted fd" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client_fd, server_fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move server_fd)
+        defer std.sys.Net.close_quiet(move client_fd)
+        // Simulate BSD/macOS accept() inheriting O_NONBLOCK from a non-blocking listener.
+        std.sys.Net.set_nonblocking(server_fd, true)?
+
+        let big_peers: Vec<IpcPeer> = []
+        for i in 0..120 {
+            big_peers.push(IpcPeer {
+                address: "198.51.100.${i % 250}:51413",
+                client: "qBittorrent 5.0.3 (peer #${i})",
+                download_rate: (i + 1) * 1024,
+                upload_rate: 512,
+                seed: i % 2 == 0,
+                encrypted: true,
+                choked: false,
+            })
+        }
+        let resp = IpcResponse {
+            ok: true,
+            message: "running",
+            pid: 9999,
+            version: "0.7.0",
+            transfers: [
+                IpcTransfer {
+                    info_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    name: "LargeSwarmTest.mkv",
+                    magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    state: "downloading",
+                    progress_ppm: 642_000,
+                    total_done: 642_000_000,
+                    total_wanted: 1_000_000_000,
+                    download_rate: 12_000_000,
+                    upload_rate: 500_000,
+                    peers: 120,
+                    seeds: 60,
+                    paused: false,
+                    save_path: "/tmp/dl",
+                    piece_bar: [4, 4, 3, 2, 1, 0],
+                    peers_list: move big_peers,
+                },
+            ],
+        }
+        scope {
+            let srv_task = fork {
+                let got = ipc_read_request(server_fd)
+                assert(got == .Some(IpcRequest { op: "status" }))
+                assert(ipc_write_response(server_fd, resp))
+            }
+            let reply = ipc_roundtrip_fd(client_fd, IpcRequest { op: "status" })
+            srv_task.join_ok()
+            assert(reply is .Some(_))
+            if reply is .Some(r) {
+                assert(r.ok)
+                assert(r.transfers.len() == 1)
+                assert(r.transfers[0].peers_list.len() == 120)
+            }
+        }
+    }
+}
+
+test "should_stop_seeding enforces ratio and time limits" {
+    let unlimited = SeedPolicy {}
+    assert(!should_stop_seeding(10_000, 1_000, 99_999, unlimited))
+
+    let ratio_cap = SeedPolicy { max_ratio: 2.0, max_seed_seconds: 0 }
+    assert(!should_stop_seeding(1_999, 1_000, 10, ratio_cap))
+    assert(should_stop_seeding(2_000, 1_000, 10, ratio_cap))
+
+    let time_cap = SeedPolicy { max_ratio: 0.0, max_seed_seconds: 3600 }
+    assert(!should_stop_seeding(0, 1_000, 3599, time_cap))
+    assert(should_stop_seeding(0, 1_000, 3600, time_cap))
+}
+
+test "run_on_complete_hook expands placeholders safely" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tork-hook-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let out_file = std.path.join(tmp.path(), "hook.txt")
+        let tpl = "printf '%s|%s|%s' {name} {category} {hash} > ${shell_quote(out_file)}"
+        let ok = run_on_complete_hook(tpl, CompleteEvent {
+            name: "Big Buck Bunny",
+            path: "/dl/bbb.mp4",
+            category: "movies",
+            info_hash: "abc123",
+        })
+        assert(ok)
+        let written = std.sys.Fs.read_text(out_file)?
+        assert(written == "Big Buck Bunny|movies|abc123")
+    }
+}
+
+test "parse_quiet_hours handles daytime and overnight bandwidth schedules" {
+    let .Some(day) = parse_quiet_hours("09:00-18:00") else { assert(false); return }
+    assert(!is_in_quiet_window(8 * 60 + 59, day))
+    assert(is_in_quiet_window(9 * 60, day))
+    assert(is_in_quiet_window(17 * 60 + 59, day))
+    assert(!is_in_quiet_window(18 * 60, day))
+
+    let .Some(night) = parse_quiet_hours("22:30-07:00") else { assert(false); return }
+    assert(!is_in_quiet_window(22 * 60, night))
+    assert(is_in_quiet_window(22 * 60 + 30, night))
+    assert(is_in_quiet_window(2 * 60, night))
+    assert(!is_in_quiet_window(7 * 60, night))
+
+    assert(parse_quiet_hours("25:00-01:00") is .None)
+    assert(parse_quiet_hours("10:00-10:00") is .None)
+}
+
+test "replace_executable and rollback_binary preserve executable mode 0755" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tork-swap-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let exe = std.path.join(tmp.path(), "tork")
+        let staged = std.path.join(tmp.path(), "tork.new")
+
+        std.sys.write_text(exe, "#!/bin/sh\necho 'tork 0.6.1'\n")?
+        std.sys.write_text(staged, "#!/bin/sh\necho 'tork 0.7.0'\n")?
+
+        let prev = replace_executable(exe, staged)?
+        assert(prev == "${exe}.prev")
+        assert(smoke_test_binary(exe)? == "tork 0.7.0")
+        assert(smoke_test_binary(prev)? == "tork 0.6.1")
+
+        let restored = rollback_binary(exe)?
+        assert(restored == "tork 0.6.1")
+        assert(smoke_test_binary(exe)? == "tork 0.6.1")
+    }
+}

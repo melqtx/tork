@@ -1,0 +1,104 @@
+/// Persistent download state with `.lastgood` recovery and `.bak` preservation.
+/// Wire-compatible with Go's ~/.tork/state.json.
+namespace config
+
+@derive(Eq, Show)
+pub struct StateError { pub message: str }
+
+@derive(Eq, Show, std.Json)
+pub struct StateEntry {
+    pub magnet: str = ""
+    pub name: str = ""
+    pub category: str = ""
+    pub paused: bool = false
+    pub done: bool = false
+    pub download_dir: str = ""
+    pub data_path: str = ""
+    pub bytes_completed: i64 = 0
+    pub length: i64 = 0
+    pub excluded: Vec<i64> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct State {
+    pub entries: Vec<StateEntry> = []
+}
+
+pub fn State.new() -> State { State {} }
+
+/// Inserts or replaces an entry keyed by `magnet`.
+pub fn State.upsert(mut s: State, move entry: StateEntry) {
+    for i in 0..s.entries.len() {
+        if s.entries[i].magnet == entry.magnet {
+            s.entries[i] = move entry
+            return
+        }
+    }
+    s.entries.push(move entry)
+}
+
+/// Removes the entry with `magnet`, returning true if one existed.
+pub fn State.remove(mut s: State, magnet: str) -> bool {
+    let old = std.mem.take(mut s.entries)
+    let next: Vec<StateEntry> = []
+    let found = false
+    for e in move old {
+        if e.magnet == magnet {
+            found = true
+        } else {
+            next.push(move e)
+        }
+    }
+    s.entries = move next
+    found
+}
+
+/// Loads `path` with automatic fallback to `<path>.lastgood` if the primary
+/// file is missing or corrupt. Damaged primary data is preserved to `<path>.bak`.
+pub fn State.load(path: str) -> State needs { std.sys.Fs } fails { StateError } {
+    let lastgood = "${path}.lastgood"
+    let has_primary = std.sys.Fs.exists(path) ?? false
+    if has_primary {
+        let raw = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => fail StateError { message: "read state failed" },
+            std.Malformed { .. } => fail StateError { message: "read state: invalid utf-8" },
+        }
+        if (try std.json.decode<State>(raw)).ok() is .Some(decoded) {
+            return decoded
+        }
+        // Preserve damaged primary file before attempting recovery.
+        let _ = (try std.sys.write_text("${path}.bak", raw)).ok()
+    }
+
+    if !(std.sys.Fs.exists(lastgood) ?? false) {
+        if !has_primary { return State {} }
+        fail StateError { message: "state file is corrupt and no .lastgood snapshot exists" }
+    }
+
+    let backup = try { std.sys.Fs.read_text(lastgood)? } catch {
+        std.sys.IoError { .. } => fail StateError { message: "read lastgood failed" },
+        std.Malformed { .. } => fail StateError { message: "read lastgood: invalid utf-8" },
+    }
+    let recovered = try { std.json.decode<State>(backup)? } catch {
+        std.json.Bad { .. } => fail StateError { message: "invalid last-good state JSON" },
+    }
+    let _ = (try std.sys.write_text(path, backup)).ok()
+    recovered
+}
+
+/// Persists `state.json` and updates the sibling `state.json.lastgood` recovery copy.
+pub fn State.save(s: State, path: str) needs { std.sys.Fs } fails { StateError } {
+    if (try std.path.parent(path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = (try std.sys.Fs.make_dir_all(parent)).ok()
+        }
+    }
+    let encoded = std.json.encode(s)
+    let pretty = (try std.json.format_pretty(encoded)).ok() ?? encoded
+    try { std.sys.write_text(path, "${pretty}\n")? } catch {
+        std.sys.IoError { .. } => fail StateError { message: "write state failed" },
+    }
+    try { std.sys.write_text("${path}.lastgood", "${pretty}\n")? } catch {
+        std.sys.IoError { .. } => fail StateError { message: "write lastgood failed" },
+    }
+}

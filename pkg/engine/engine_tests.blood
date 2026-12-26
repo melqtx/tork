@@ -1,0 +1,205 @@
+namespace engine
+
+priv const TENTH_SECOND: u64 = 100_000_000
+
+test "playback piece planner prioritizes head, tail, and readahead" {
+    // 100 MiB movie with 1 MiB pieces -> 100 pieces [0, 100)
+    let plan = plan_playback_pieces(0, 100, 1024 * 1024)
+    assert(plan.head_begin == 0)
+    assert(plan.head_end == 8)
+    assert(plan.readahead_end == 24)
+    assert(plan.tail_begin == 98)
+    assert(plan.file_end == 100)
+
+    let changes = playback_priority_changes(plan)
+    assert(changes.len() == 100)
+    assert(changes[0].1 == btorrent.Priority.TOP)
+    assert(changes[7].1 == btorrent.Priority.TOP)
+    assert(changes[8].1 == READAHEAD_PRIORITY)
+    assert(changes[23].1 == READAHEAD_PRIORITY)
+    assert(changes[24].1 == btorrent.Priority.NORMAL)
+    assert(changes[97].1 == btorrent.Priority.NORMAL)
+    assert(changes[98].1 == btorrent.Priority.TOP)
+    assert(changes[99].1 == btorrent.Priority.TOP)
+}
+
+test "strict proxy config fails closed on dht, lsd, upnp, and natpmp" {
+    let cfg = Config {
+        strict_proxy: true,
+        proxy_host: "127.0.0.1",
+        proxy_port: 9050,
+    }
+    let bt = cfg.to_btorrent()
+    assert(!bt.settings.enable_dht)
+    assert(!bt.settings.enable_lsd)
+    assert(!bt.settings.enable_upnp)
+    assert(!bt.settings.enable_natpmp)
+    assert(bt.settings.proxy_type == .Socks5)
+    assert(bt.settings.proxy_hostname == "127.0.0.1")
+    assert(bt.settings.proxy_port == 9050)
+    assert(bt.settings.proxy_hostnames)
+    assert(bt.settings.proxy_peer_connections)
+    assert(bt.settings.proxy_tracker_connections)
+}
+
+test "btorrent engine seeds and downloads a file byte-for-byte over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let tmp = std.r#test.TempDir.with_prefix("tork-blood-engine-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let seed_dir = std.path.join(tmp.path(), "seed")
+        let dl_dir = std.path.join(tmp.path(), "dl")
+        std.sys.Fs.make_dir_all(seed_dir)?
+        std.sys.Fs.make_dir_all(dl_dir)?
+
+        // Build a 128 KiB deterministic payload spanning multiple 16 KiB blocks.
+        let total_bytes: u64 = 128 * 1024
+        let payload = std.bytes.Bytes.with_capacity(total_bytes)
+        for i in 0..total_bytes {
+            payload.push_byte(((i * 31 + 17) % 251).to_u8())
+        }
+        let expected = std.bytes.Bytes.into_vec(move payload)
+        let src_path = std.path.join(seed_dir, "sample.bin")
+        std.sys.Fs.write(src_path, expected)?
+
+        let made = btorrent.create_torrent(src_path, btorrent.CreateOptions {}, btorrent.CreateProgress.new())?.write()?
+
+        let seed_cfg = loopback_config(seed_dir)
+        let (seeder_session, seeder_lanes) = btorrent.start(seed_cfg.to_btorrent())?
+        defer seeder_lanes.close()
+
+        scope {
+            let seeding = fork { seeder_lanes.run() }
+            defer seeding.join_ok()
+            let seeder = Engine { session: seeder_session, config: seed_cfg }
+            defer Engine.stop(move seeder)
+
+            let seed_id = seeder.add_torrent_bytes(made, seed_dir, move [])?
+            let max_ticks: u64 = 200
+            let seed_ready = false
+            for _ in 0..max_ticks {
+                let _ = seeder.session.wait_alerts(TENTH_SECOND)?
+                let snap = seeder.snapshot(seed_id)?
+                if snap.state is .Seeding | .Done {
+                    seed_ready = true
+                    break
+                }
+            }
+            assert(seed_ready)
+
+            let dl_cfg = loopback_config(dl_dir)
+            let (dl_session, dl_lanes) = btorrent.start(dl_cfg.to_btorrent())?
+            defer dl_lanes.close()
+
+            scope {
+                let work = fork { dl_lanes.run() }
+                defer work.join_ok()
+                let downloader = Engine { session: dl_session, config: dl_cfg }
+                defer Engine.stop(move downloader)
+
+                let peers: Vec<std.sys.SocketAddr> = [std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, seeder.listen_port())]
+                let dl_id = downloader.add_torrent_bytes(made, dl_dir, move peers)?
+
+                let finished = false
+                for _ in 0..max_ticks {
+                    let _ = downloader.session.wait_alerts(TENTH_SECOND)?
+                    let _ = seeder.session.wait_alerts(0)?
+                    let snap = downloader.snapshot(dl_id)?
+                    if snap.state is .Seeding | .Done {
+                        assert(snap.progress_ppm == 1_000_000)
+                        assert(snap.total_done == expected.len())
+                        finished = true
+                        break
+                    }
+                }
+                assert(finished)
+            }
+        }
+
+        let downloaded = std.sys.Fs.read(std.path.join(dl_dir, "sample.bin"))?
+        assert(downloaded == expected)
+    }
+}
+
+test "piece_bar_buckets and render_piece_bar summarize piece bitfields" {
+    let bf = btorrent.Bitfield.new(16)
+    let empty_buckets = piece_bar_buckets(bf, 4)
+    assert(empty_buckets == [0, 0, 0, 0])
+    assert(render_piece_bar(empty_buckets) == "····")
+
+    // Fill bucket 0 (4/4 = 100% -> 4), bucket 1 (3/4 = 75% -> 3),
+    // bucket 2 (2/4 = 50% -> 2), bucket 3 (1/4 = 25% -> 1)
+    for i in 0..4u64 { bf.insert(i) }
+    for i in 4..7u64 { bf.insert(i) }
+    for i in 8..10u64 { bf.insert(i) }
+    bf.insert(12)
+
+    let buckets = piece_bar_buckets(bf, 4)
+    assert(buckets == [4, 3, 2, 1])
+    assert(render_piece_bar(buckets) == "█▓▒░")
+}
+
+test "fastresume saves, loads, and restores btorrent torrents without re-hashing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, btorrent.device.System } {
+        let tmp = std.r#test.TempDir.with_prefix("tork-fastresume-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let cfg_dir = std.path.join(tmp.path(), "cfg")
+        let dl_dir = std.path.join(tmp.path(), "dl")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        std.sys.Fs.make_dir_all(dl_dir)?
+
+        let payload = std.bytes.Bytes.with_capacity(64 * 1024)
+        for i in 0..(64 * 1024u64) { payload.push_byte((i % 251).to_u8()) }
+        let src_path = std.path.join(dl_dir, "clip.mp4")
+        std.sys.Fs.write(src_path, std.bytes.Bytes.into_vec(move payload))?
+        let made = btorrent.create_torrent(src_path, btorrent.CreateOptions {}, btorrent.CreateProgress.new())?.write()?
+
+        let eng_cfg = loopback_config(dl_dir)
+        let (sess, lanes) = btorrent.start(eng_cfg.to_btorrent())?
+        defer lanes.close()
+        scope {
+            let work = fork { lanes.run() }
+            defer work.join_ok()
+            let eng = Engine { session: sess, config: eng_cfg }
+            defer Engine.stop(move eng)
+
+            let id = eng.add_torrent_bytes(made, dl_dir, move [])?
+            let hash_hex = ""
+            for _ in 0..100u64 {
+                let _ = eng.session.wait_alerts(50_000_000)?
+                let snap = eng.snapshot(id)?
+                if snap.state is .Seeding | .Done {
+                    hash_hex = snap.info_hash
+                    break
+                }
+            }
+            assert(!hash_hex.is_empty())
+
+            // Verify Engine.files and Engine.set_file_priority work on live metadata.
+            let files = eng.files(id)?
+            assert(files.len() == 1)
+            assert(files[0].path == "clip.mp4")
+            assert(files[0].size == 64 * 1024)
+            eng.set_file_priority(id, 0, 7)?
+
+            // Save fastresume via btorrent SaveResumeData alert.
+            eng.request_resume_save(id, true)?
+            let saved = false
+            for _ in 0..40u64 {
+                for p in eng.session.wait_alerts(50_000_000)? {
+                    if p.alert is .SaveResumeData { data, .. } {
+                        assert(save_resume_bytes(cfg_dir, hash_hex, data))
+                        saved = true
+                    }
+                }
+                if saved { break }
+            }
+            assert(saved)
+        }
+
+        // Load saved .fastresume files back and verify round-trip.
+        let loaded = load_all_resume_files(cfg_dir)
+        assert(loaded.len() == 1)
+    }
+}

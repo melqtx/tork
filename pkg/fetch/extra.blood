@@ -1,0 +1,347 @@
+/// Extra indexers (Nyaa RSS/XML, EZTV JSON, generic Torznab/RSS XML) and
+/// mirror-failover helpers for YTS and TPB.
+namespace fetch
+
+pub const NYAA_BASE_URL: str = "https://nyaa.si"
+pub const EZTV_BASE_URL: str = "https://eztvx.to"
+
+pub const YTS_MIRRORS: [str; 4] = [
+    "https://movies-api.accel.li",
+    "https://yts.rs",
+    "https://yts.pw",
+    "https://yts.lt",
+]
+
+pub const TPB_MIRRORS: [str; 3] = [
+    "https://apibay.org",
+    "https://thepiratebay.zone/apibay",
+    "https://piratebay.party/apibay",
+]
+
+@derive(Eq, Show)
+pub struct FeedItem {
+    pub title: str
+    pub guid: str
+    pub link: str
+    pub magnet: str
+    pub info_hash: str
+    pub size: u64
+    pub seeders: i64
+    pub leechers: i64
+    pub trusted: bool
+}
+
+/// Builds the HTTP GET request for Nyaa's RSS search endpoint.
+pub fn nyaa_request(query: str, base_url: str = NYAA_BASE_URL) -> http.ClientRequest {
+    let url = "${base_url}/?page=rss&q=${url_encode_space(query.trim())}&c=0_0&f=0"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 3_500, headers_ms: 5_000, total_ms: 7_000, idle_ms: 5_000 })
+    (try req.with_header("User-Agent", USER_AGENT)).ok() ?? http.ClientRequest.get(url)
+}
+
+/// Builds the HTTP GET request for EZTV's JSON torrent API.
+pub fn eztv_request(base_url: str = EZTV_BASE_URL) -> http.ClientRequest {
+    let url = "${base_url}/api/get-torrents?limit=50&page=1"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 12_000, total_ms: 15_000, idle_ms: 12_000 })
+    (try req.with_header("User-Agent", USER_AGENT)).ok() ?? http.ClientRequest.get(url)
+}
+
+/// Fetches an RSS 2.0 / Nyaa / Torznab feed over HTTPS and parses its `<item>` entries.
+pub fn fetch_rss_feed(url: str) -> Vec<FeedItem> needs { http.Client } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return [] }
+    let req = http.ClientRequest.get(trimmed)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 8_000, total_ms: 12_000, idle_ms: 8_000 })
+    let req = (try req.with_header("User-Agent", USER_AGENT)).ok() ?? http.ClientRequest.get(trimmed)
+    let results = http.Client.execute_all([req], 1)
+    if results.is_empty() { return [] }
+    match results[0] {
+        .Ok(resp) if resp.status >= 200 && resp.status < 300 => {
+            let body = (try std.text.from_utf8_slice(resp.body)).ok() ?? ""
+            parse_rss_xml(body)
+        }
+        _ => [],
+    }
+}
+
+/// Parses RSS 2.0 / Nyaa / Torznab XML `<item>` entries without external XML deps.
+pub fn parse_rss_xml(xml: str) -> Vec<FeedItem> {
+    let out: Vec<FeedItem> = []
+    let pos: u64 = 0
+    loop {
+        let start = try { xml.find_from("<item", pos)? } catch { std.NotFound { .. } => break }
+        let tag_end = try { xml.find_from(">", start)? } catch { std.NotFound { .. } => break }
+        let close = try { xml.find_from("</item>", tag_end)? } catch { std.NotFound { .. } => break }
+        let chunk = xml[tag_end + 1..close].clone()
+        pos = close + 7
+
+        let title = xml_unescape(xml_tag_text(chunk, "title"))
+        if title.is_empty() { continue }
+        let guid = xml_unescape(xml_tag_text(chunk, "guid"))
+        let link = xml_unescape(xml_tag_text(chunk, "link"))
+        let enc_url = xml_unescape(xml_attr(chunk, "enclosure", "url"))
+        let nyaa_hash = core.to_ascii_lower(xml_tag_text(chunk, "nyaa:infoHash").trim())
+        let torznab_hash = core.to_ascii_lower(torznab_attr(chunk, "infohash"))
+        let info_hash = if !nyaa_hash.is_empty() { nyaa_hash } else { torznab_hash }
+
+        let magnet = if link.starts_with("magnet:?") {
+            link.clone()
+        } else if enc_url.starts_with("magnet:?") {
+            enc_url.clone()
+        } else {
+            let tz_mag = xml_unescape(torznab_attr(chunk, "magneturl"))
+            if tz_mag.starts_with("magnet:?") {
+                tz_mag
+            } else if !info_hash.is_empty() {
+                build_magnet(info_hash, title)
+            } else {
+                ""
+            }
+        }
+
+        let seed_s = xml_tag_text(chunk, "nyaa:seeders")
+        let seed_s = if seed_s.is_empty() { torznab_attr(chunk, "seeders") } else { seed_s }
+        let leech_s = xml_tag_text(chunk, "nyaa:leechers")
+        let leech_s = if leech_s.is_empty() { torznab_attr(chunk, "peers") } else { leech_s }
+        let seeders = (try std.num.parse_i64(seed_s.trim())).ok() ?? 0
+        let leechers = (try std.num.parse_i64(leech_s.trim())).ok() ?? 0
+
+        let size_s = xml_tag_text(chunk, "nyaa:size")
+        let size: u64 = if !size_s.is_empty() {
+            core.parse_byte_size(size_s) ?? 0
+        } else {
+            let tz_size = torznab_attr(chunk, "size")
+            (try std.num.parse_u64(tz_size.trim())).ok() ?? 0
+        }
+        let trusted = core.to_ascii_lower(xml_tag_text(chunk, "nyaa:trusted").trim()) == "yes"
+        let effective_link = if !link.is_empty() { link } else { enc_url }
+
+        out.push(FeedItem {
+            title,
+            guid,
+            link: effective_link,
+            magnet,
+            info_hash,
+            size,
+            seeders,
+            leechers,
+            trusted,
+        })
+    }
+    out
+}
+
+/// Converts Nyaa RSS XML into normalized `search.Result` items.
+pub fn parse_nyaa_rss(xml: str) -> Vec<search.Result> {
+    let items = parse_rss_xml(xml)
+    let out: Vec<search.Result> = Vec.with_capacity(items.len())
+    for it in move items {
+        if it.magnet.is_empty() && it.info_hash.is_empty() { continue }
+        out.push(search.Result {
+            title: it.title,
+            info_hash: it.info_hash,
+            magnet: it.magnet,
+            size: it.size,
+            seeders: it.seeders,
+            leechers: it.leechers,
+            known_seeders: true,
+            known_leechers: true,
+            provider: "nyaa",
+            category: "anime",
+            trusted: it.trusted,
+        })
+    }
+    out
+}
+
+/// Parses EZTV's JSON response and filters matches against `query` tokens.
+pub fn parse_eztv_json(body: str, query: str) -> Vec<search.Result> {
+    let out: Vec<search.Result> = []
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw)
+    let torrents = try { root.field("torrents")? } catch { std.json.Bad { .. } => return out }
+
+    let q_words: Vec<str> = []
+    for w in core.to_ascii_lower(query.trim()).split(" ") {
+        let tw = w.trim()
+        if !tw.is_empty() { q_words.push(tw) }
+    }
+
+    let idx: u64 = 0
+    loop {
+        let item = try { torrents.index(idx)? } catch { std.json.Bad { .. } => break }
+        idx += 1
+        let title = json_str_pub(item, "title")
+        if title.is_empty() { continue }
+        let title_low = core.to_ascii_lower(title)
+        let matches = for w in q_words {
+            if !title_low.contains(w) { break false }
+        } else { true }
+        if !matches { continue }
+
+        let hash = core.to_ascii_lower(json_str_pub(item, "hash"))
+        let magnet = json_str_pub(item, "magnet_url")
+        if magnet.is_empty() && !hash.is_empty() {
+            magnet = build_magnet(hash, title)
+        }
+        if magnet.is_empty() { continue }
+        let size = json_u64_pub(item, "size_bytes")
+        let seeders = json_i64_pub(item, "seeds")
+        let leechers = json_i64_pub(item, "peers")
+        out.push(search.Result {
+            title,
+            info_hash: hash,
+            magnet,
+            size,
+            seeders,
+            leechers,
+            known_seeders: true,
+            known_leechers: true,
+            provider: "eztv",
+            category: "tv",
+        })
+    }
+    out
+}
+
+/// Queries YTS across mirror fallbacks (`yts.mx`, `yts.rs`, `yts.lt`, `yts.am`)
+/// until one mirror responds cleanly.
+pub fn search_yts_with_mirrors(query: str) -> (Vec<search.Result>, str) needs { http.Client } {
+    let last_err = ""
+    for base in YTS_MIRRORS {
+        let req = yts_request(query, base)
+        match (try http.Client.execute(req)) {
+            .Err(err) => last_err = http.ClientError.describe(err),
+            .Ok(resp) => {
+                if !resp.is_ok() {
+                    last_err = "HTTP error on $base"
+                    continue
+                }
+                if (try resp.text()).ok() is .Some(body) {
+                    return (parse_yts_json(body), "")
+                }
+                last_err = "unreadable body on $base"
+            }
+        }
+    }
+    ([], last_err)
+}
+
+/// Queries TPB across mirror fallbacks until one responds cleanly.
+pub fn search_tpb_with_mirrors(query: str) -> (Vec<search.Result>, str) needs { http.Client } {
+    let last_err = ""
+    for base in TPB_MIRRORS {
+        let req = tpb_request(query, base)
+        match (try http.Client.execute(req)) {
+            .Err(err) => last_err = http.ClientError.describe(err),
+            .Ok(resp) => {
+                if !resp.is_ok() {
+                    last_err = "HTTP error on $base"
+                    continue
+                }
+                if (try resp.text()).ok() is .Some(body) {
+                    return (parse_tpb_json(body), "")
+                }
+                last_err = "unreadable body on $base"
+            }
+        }
+    }
+    ([], last_err)
+}
+
+// --- XML parsing helpers ---
+
+priv fn xml_tag_text(chunk: str, tag: str) -> str {
+    let open = "<${tag}"
+    let close = "</${tag}>"
+    let start = try { chunk.find(open)? } catch { std.NotFound { .. } => return "" }
+    let gt = try { chunk.find_from(">", start)? } catch { std.NotFound { .. } => return "" }
+    if gt > start && chunk.byte(gt - 1) == '/' { return "" }
+    let end = try { chunk.find_from(close, gt + 1)? } catch { std.NotFound { .. } => return "" }
+    let body = chunk[gt + 1..end].trim()
+    if body.starts_with("<![CDATA[") && body.ends_with("]]>") && body.len() >= 12 {
+        return body[9..body.len() - 3].clone()
+    }
+    body
+}
+
+priv fn xml_attr(chunk: str, tag: str, attr: str) -> str {
+    let start = try { chunk.find("<${tag}")? } catch { std.NotFound { .. } => return "" }
+    let gt = try { chunk.find_from(">", start)? } catch { std.NotFound { .. } => return "" }
+    let header = chunk[start..gt].clone()
+    extract_attr_val(header, attr)
+}
+
+priv fn torznab_attr(chunk: str, name: str) -> str {
+    let pos: u64 = 0
+    loop {
+        let start = try { chunk.find_from("torznab:attr", pos)? } catch { std.NotFound { .. } => return "" }
+        let gt = try { chunk.find_from(">", start)? } catch { std.NotFound { .. } => return "" }
+        let elem = chunk[start..gt].clone()
+        pos = gt + 1
+        if core.to_ascii_lower(extract_attr_val(elem, "name")) == core.to_ascii_lower(name) {
+            return extract_attr_val(elem, "value")
+        }
+    }
+}
+
+priv fn extract_attr_val(tag_header: str, attr: str) -> str {
+    let dq = "${attr}=\""
+    if (try tag_header.find(dq)).ok() is .Some(i) {
+        let val_start = i + dq.len()
+        if (try tag_header.find_from("\"", val_start)).ok() is .Some(end) {
+            return tag_header[val_start..end].clone()
+        }
+    }
+    let sq = "${attr}='"
+    if (try tag_header.find(sq)).ok() is .Some(i) {
+        let val_start = i + sq.len()
+        if (try tag_header.find_from("'", val_start)).ok() is .Some(end) {
+            return tag_header[val_start..end].clone()
+        }
+    }
+    ""
+}
+
+pub fn xml_unescape(s: str) -> str {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+priv fn json_str_pub(c: std.json.Cursor, key: str) -> str {
+    let opt: Option<str> = try { .Some(c.field(key)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    opt ?? ""
+}
+
+priv fn json_i64_pub(c: std.json.Cursor, key: str) -> i64 {
+    try {
+        let f = c.field(key)?
+        try { f.as_i64()? } catch {
+            std.json.Bad { .. } => {
+                let s = f.as_str()?
+                (try std.num.parse_i64(s.trim())).ok() ?? 0
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => 0,
+    }
+}
+
+priv fn json_u64_pub(c: std.json.Cursor, key: str) -> u64 {
+    try {
+        let f = c.field(key)?
+        try { f.as_u64()? } catch {
+            std.json.Bad { .. } => {
+                let s = f.as_str()?
+                (try std.num.parse_u64(s.trim())).ok() ?? 0
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => 0,
+    }
+}

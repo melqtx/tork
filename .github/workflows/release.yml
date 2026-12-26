@@ -1,0 +1,184 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach binaries to (e.g. v0.7.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-blood:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            host: macos-arm64
+            target: darwin-arm64
+          - os: ubuntu-latest
+            host: linux-x86_64
+            target: linux-amd64
+          - os: ubuntu-24.04-arm
+            host: linux-arm64
+            target: linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+
+      - name: Install Blood 0.0.19 (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=0.0.19
+          archive="blood-${ver}-${{ matrix.host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp=$(mktemp -d)
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Verify, build, and archive native Blood binary
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          blood check pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui pkg/cli
+          blood lint pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui pkg/cli
+          mkdir -p dist/stage
+          BLOOD_CPU=generic blood build cli.main -o dist/stage/tork --release
+          GOT_VER=$(./dist/stage/tork --version)
+          echo "Built: ${GOT_VER}"
+          if [ "${GOT_VER}" != "tork ${VER}" ]; then
+            echo "ERROR: binary reports '${GOT_VER}', expected 'tork ${VER}' (update pkg/cli/main.blood VERSION before tagging)" >&2
+            exit 1
+          fi
+          ASSET="tork-${{ matrix.target }}.tar.gz"
+          tar -C dist/stage -czf "dist/${ASSET}" tork
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          else
+            (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tork-${{ matrix.target }}
+          path: |
+            dist/tork-${{ matrix.target }}.tar.gz
+            dist/tork-${{ matrix.target }}.tar.gz.sha256
+
+  build-go-fallback:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            goos: darwin
+            goarch: amd64
+            target: darwin-amd64
+            ext: .tar.gz
+          - os: windows-latest
+            goos: windows
+            goarch: amd64
+            target: windows-amd64
+            ext: .zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.10"
+          cache: true
+
+      - name: Build and archive (Unix)
+        if: matrix.goos != 'windows'
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          mkdir -p dist/stage
+          go build -trimpath -ldflags "-s -w -X main.version=${VER}" -o dist/stage/tork ./cmd/tork
+          ./dist/stage/tork --version
+          ASSET="tork-${{ matrix.target }}.tar.gz"
+          tar -C dist/stage -czf "dist/${ASSET}" tork
+          shasum -a 256 "dist/${ASSET}" | sed 's|dist/||' > "dist/${ASSET}.sha256"
+
+      - name: Build and archive (Windows)
+        if: matrix.goos == 'windows'
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:TAG.TrimStart("v")
+          New-Item -ItemType Directory -Force -Path dist\stage | Out-Null
+          go build -trimpath -ldflags "-s -w -X main.version=$ver" -o dist\stage\tork.exe ./cmd/tork
+          .\dist\stage\tork.exe --version
+          $asset = "tork-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist\stage\tork.exe -DestinationPath "dist\$asset" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "dist\$asset").Hash.ToLower()
+          "$hash  $asset" | Out-File -Encoding ascii -NoNewline "dist\$asset.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tork-${{ matrix.target }}
+          path: |
+            dist/tork-${{ matrix.target }}${{ matrix.ext }}
+            dist/tork-${{ matrix.target }}${{ matrix.ext }}.sha256
+
+  publish:
+    needs: [build-blood, build-go-fallback]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && cat *.sha256 > SHA256SUMS.txt)
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes
+          fi

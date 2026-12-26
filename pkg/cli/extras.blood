@@ -1,0 +1,267 @@
+/// Selective file picker (`tork-blood files`), UPnP/DLNA TV casting
+/// (`tork-blood cast`), and native OS `magnet:` protocol handler installer
+/// (`tork-blood install-handler`).
+namespace cli
+
+/// Inspects or updates individual file download priorities for a live torrent
+/// running in `tork-blood daemon`.
+priv fn run_files(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork files <hash_prefix> [--skip 0,2] [--only 1]")
+        return 2
+    }
+    let hash = args[0]
+    let skip_csv = ""
+    let only_csv = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--skip" && i + 1 < args.len() {
+            skip_csv = args[i + 1].clone()
+            i += 2
+        } else if a == "--only" && i + 1 < args.len() {
+            only_csv = args[i + 1].clone()
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let cfg = config.load_read_only(default_config_dir())
+    let sock = daemon.ipc_socket_path(cfg.dir)
+    let .Some(resp) = daemon.ipc_call(sock, daemon.IpcRequest { op: "files", hash: hash.clone() }) else {
+        std.sys.Stdio.eprintln("tork files: no daemon running (start with `tork daemon`)")
+        return 1
+    }
+    if !resp.ok {
+        std.sys.Stdio.eprintln("tork files: ${resp.message}")
+        return 1
+    }
+
+    if !skip_csv.is_empty() {
+        for part in skip_csv.split(",") {
+            if (try std.num.parse_i64(part.trim())).ok() is .Some(idx) {
+                let _ = daemon.ipc_call(sock, daemon.IpcRequest { op: "set_file", hash: hash.clone(), file_index: idx, file_priority: 0 })
+            }
+        }
+    }
+    if !only_csv.is_empty() {
+        let keep: Set<u64> = Set.new()
+        for part in only_csv.split(",") {
+            if (try std.num.parse_u64(part.trim())).ok() is .Some(idx) {
+                let _ = keep.insert(idx)
+            }
+        }
+        for f in resp.files {
+            let prio: i64 = if keep.contains(f.index.to_u64()) { 4 } else { 0 }
+            let _ = daemon.ipc_call(sock, daemon.IpcRequest { op: "set_file", hash: hash.clone(), file_index: f.index.to_i64(), file_priority: prio })
+        }
+    }
+
+    // Re-fetch to show updated priorities cleanly.
+    let final_resp = daemon.ipc_call(sock, daemon.IpcRequest { op: "files", hash: hash.clone() }) ?? resp
+    if final_resp.files.is_empty() {
+        println("No file metadata available yet (still fetching metadata).")
+        return 0
+    }
+    for f in final_resp.files {
+        let prio_lbl = if f.priority == 0 { "skip" } else if f.priority >= 7 { "top " } else { "norm" }
+        let pct = if f.size > 0 { (f.verified * 100) / f.size } else { 0 }
+        println("  [${f.index}] [${prio_lbl}] ${pct}%  ${core.format_bytes(f.size)}  ${f.path}")
+    }
+    0
+}
+
+/// Discovers UPnP/DLNA MediaRenderers on the local Wi-Fi and beams a local
+/// media file to the selected TV via zero-copy HTTP Range streaming.
+priv fn run_cast(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork cast <video_file> [--device NAME]")
+        return 2
+    }
+    let file_path = args[0]
+    let want_device = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if (args[i] == "--device" || args[i] == "-d") && i + 1 < args.len() {
+            want_device = core.to_ascii_lower(args[i + 1])
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    if !(std.sys.Fs.exists(file_path) ?? false) {
+        std.sys.Stdio.eprintln("tork cast: file not found: $file_path")
+        return 1
+    }
+    let .Some(lan_ip) = detect_lan_ipv4() else {
+        std.sys.Stdio.eprintln("tork cast: could not detect LAN IPv4 address")
+        return 1
+    }
+
+    println("Discovering DLNA/UPnP TVs on your LAN…")
+    let devices = stream.discover_dlna_devices(1800)
+    if devices.is_empty() {
+        println("No UPnP/DLNA MediaRenderer devices found on this network.")
+        return 1
+    }
+    let chosen_idx: u64 = 0
+    for idx in 0..devices.len() {
+        println("  [${idx + 1}] ${devices[idx].name} (${devices[idx].location})")
+        if !want_device.is_empty() && core.to_ascii_lower(devices[idx].name).contains(want_device) {
+            chosen_idx = idx
+        }
+    }
+    let target_dev = devices[chosen_idx]
+
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, 0), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("tork cast: failed to bind local HTTP server")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+    let media_url = "http://${lan_ip}:${port}/video"
+
+    println("Casting ${file_path} -> ${target_dev.name} (${media_url})")
+    if !stream.cast_to_device(target_dev, media_url, file_path) {
+        std.sys.Stdio.eprintln("tork cast: TV rejected SetAVTransportURI/Play")
+        return 1
+    }
+    println("Playing on ${target_dev.name} (keep running while watching; Ctrl+C to stop)...")
+
+    loop {
+        let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        serve_cast_conn(move conn, file_path)
+    }
+    0
+}
+
+priv fn serve_cast_conn(move conn: std.os.Fd, file_path: str) needs { std.sys.Fs, std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn)
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let n = (try std.sys.Net.recv_upto(conn, mut rx, 16384)).ok() ?? 0
+    if n == 0 { return }
+    let raw = (try rx.to_str()).ok() ?? ""
+    let lines = raw.split("\r\n")
+    if lines.is_empty() { return }
+    let is_head = lines[0].starts_with("HEAD ")
+    let range_hdr = ""
+    for i in 1..lines.len() {
+        if core.split_once(lines[i], ":") is .Some(pair) {
+            if core.to_ascii_lower(pair.0.trim()) == "range" {
+                range_hdr = pair.1.trim()
+            }
+        }
+    }
+    let _ = stream.serve_file_http(conn, file_path, range_hdr, is_head)
+}
+
+/// Registers `tork-blood` as the native OS `magnet:` URL protocol handler
+/// (macOS LaunchServices `.app` bundle or Linux XDG `.desktop` entry).
+priv fn run_install_handler() -> u8 needs { std.sys.Host } {
+    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+    if exe.is_empty() {
+        std.sys.Stdio.eprintln("tork install-handler: could not resolve executable path")
+        return 1
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+
+    match std.os.target() {
+        .MacOs => {
+            let app_dir = std.path.join(std.path.join(home, "Applications"), "TorkMagnetHandler.app")
+            let macos_dir = std.path.join(std.path.join(app_dir, "Contents"), "MacOS")
+            let _ = (try std.sys.Fs.make_dir_all(macos_dir)).ok()
+
+            let plist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>dev.tork.magnet-handler</string>
+  <key>CFBundleName</key>
+  <string>TorkMagnetHandler</string>
+  <key>CFBundleExecutable</key>
+  <string>handler</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key>
+      <string>BitTorrent Magnet URL</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>magnet</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
+"""
+            let plist_path = std.path.join(std.path.join(app_dir, "Contents"), "Info.plist")
+            if (try std.sys.write_text(plist_path, plist)).is_err() {
+                std.sys.Stdio.eprintln("tork install-handler: failed to write $plist_path")
+                return 1
+            }
+
+            let safe_exe = exe.replace("'", "'\\''")
+            let launcher = "#!/bin/sh\n'${safe_exe}' add \"$1\" >/dev/null 2>&1 &\n"
+            let bin_path = std.path.join(macos_dir, "handler")
+            if (try std.sys.write_text(bin_path, launcher)).is_err() {
+                std.sys.Stdio.eprintln("tork install-handler: failed to write $bin_path")
+                return 1
+            }
+            let ch = std.sys.command("/bin/chmod")
+            std.sys.arg(mut ch, "+x")
+            std.sys.arg(mut ch, bin_path)
+            let _ = (try std.sys.Process.run_status(ch)).ok()
+
+            let lsreg = std.sys.command("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+            std.sys.arg(mut lsreg, "-f")
+            std.sys.arg(mut lsreg, app_dir)
+            let _ = (try std.sys.Process.run_status(lsreg)).ok()
+
+            println("Installed macOS magnet: handler at $app_dir")
+            println("Clicking any magnet:? link in your browser will now queue directly into tork.")
+            0
+        }
+        .Linux => {
+            let apps_dir = std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "applications")
+            let _ = (try std.sys.Fs.make_dir_all(apps_dir)).ok()
+            let desktop = """
+[Desktop Entry]
+Type=Application
+Name=tork Magnet Handler
+Exec="${exe}" add %u
+Terminal=false
+NoDisplay=true
+MimeType=x-scheme-handler/magnet;
+"""
+            let desktop_path = std.path.join(apps_dir, "tork-magnet.desktop")
+            if (try std.sys.write_text(desktop_path, desktop)).is_err() {
+                std.sys.Stdio.eprintln("tork install-handler: failed to write $desktop_path")
+                return 1
+            }
+            let xdg = std.sys.command("xdg-mime")
+            std.sys.arg(mut xdg, "default")
+            std.sys.arg(mut xdg, "tork-magnet.desktop")
+            std.sys.arg(mut xdg, "x-scheme-handler/magnet")
+            let _ = (try std.sys.Process.run_status(xdg)).ok()
+
+            println("Installed Linux magnet: handler at $desktop_path")
+            0
+        }
+        _ => {
+            std.sys.Stdio.eprintln("tork install-handler: unsupported OS target")
+            1
+        }
+    }
+}

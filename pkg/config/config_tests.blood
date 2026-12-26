@@ -1,0 +1,161 @@
+namespace config
+
+test "proxy parser validates socks5 urls and redacts credentials" {
+    let direct = parse_proxy("")?
+    assert(!direct.enabled)
+
+    let tor = parse_proxy("socks5h://127.0.0.1:9050")?
+    assert(tor.enabled)
+    assert(!tor.has_credentials)
+    assert(tor.host == "127.0.0.1")
+    assert(tor.port == 9050)
+    assert(tor.endpoint == "127.0.0.1:9050")
+
+    let authed = parse_proxy("socks5://alice:s3cr3t@proxy.example.org")?
+    assert(authed.enabled)
+    assert(authed.has_credentials)
+    assert(authed.port == 1080)
+    assert(authed.username == "alice")
+    assert(authed.password == "s3cr3t")
+    assert(authed.endpoint == "proxy.example.org:1080")
+    assert(!authed.endpoint.contains("s3cr3t"))
+
+    let v6 = parse_proxy("socks5://[::1]:9150")?
+    assert(v6.host == "::1")
+    assert(v6.port == 9150)
+    assert(v6.endpoint == "[::1]:9150")
+
+    assert((try parse_proxy("http://127.0.0.1:8080")).is_err())
+    assert((try parse_proxy("socks5://127.0.0.1:0")).is_err())
+    assert((try parse_proxy("socks5://127.0.0.1:9050/path")).is_err())
+    assert((try parse_proxy("socks5://:pass@127.0.0.1:9050")).is_err())
+}
+
+test "organization resolves categories and blocks unsafe paths" {
+    let org = Organization { enabled: true }
+    org.folders.insert("movies", "Films")
+
+    assert(org.resolve_dir("/dl", "Movies")? == "/dl/Films")
+    assert(org.resolve_dir("/dl", "anime")? == "/dl/anime")
+    assert(org.resolve_dir("/dl", "unknown")? == "/dl")
+
+    let disabled = Organization { enabled: false }
+    assert(disabled.resolve_dir("/dl", "movies")? == "/dl")
+
+    assert((try validate_category_folder("../escape")).is_err())
+    assert((try validate_category_folder("/abs/path")).is_err())
+    assert((try validate_category_folder("a\\b")).is_err())
+    assert((try validate_category_folder(".")).is_err())
+}
+
+test "state saves, upserts, removes, and recovers corrupt primary from lastgood" {
+    provide { std.sys.MemFs } {
+        let path = "/tork/state.json"
+        let s = State.new()
+        s.upsert(StateEntry {
+            magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            name: "Ubuntu 24.04",
+            category: "linux",
+            length: 4096,
+        })
+        s.save(path)?
+
+        let loaded = State.load(path)?
+        assert(loaded.entries.len() == 1)
+        assert(loaded.entries[0].name == "Ubuntu 24.04")
+
+        // Corrupt primary state.json -> load must recover from .lastgood and save .bak.
+        std.sys.write_text(path, "{corrupt json")?
+        let recovered = State.load(path)?
+        assert(recovered.entries.len() == 1)
+        assert(recovered.entries[0].name == "Ubuntu 24.04")
+        assert(std.sys.Fs.exists("/tork/state.json.bak")?)
+
+        assert(recovered.remove("magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+        assert(recovered.entries.is_empty())
+    }
+}
+
+test "yaml config parser loads settings, proxy, organization, and ranking" {
+    let raw = """
+# tork config
+download_dir: /data/torrents
+seed_after_complete: false
+max_connections: 120
+updates: notify
+torrent_interface: utun3
+proxy:
+  socks5: "socks5h://127.0.0.1:9050"
+organization:
+  enabled: true
+  folders:
+    movies: Films
+    anime: Shows/Anime
+ranking:
+  seeders: 55
+  dead_penalty: 2000
+"""
+    let cfg = parse_yaml_config("/home/.tork", raw)
+    assert(cfg.download_dir == "/data/torrents")
+    assert(!cfg.seed_after_complete)
+    assert(cfg.max_connections == 120)
+    assert(cfg.updates_mode() == "notify")
+    assert(cfg.torrent_interface == "utun3")
+    assert(cfg.proxy_socks5 == "socks5h://127.0.0.1:9050")
+    assert(cfg.organization.enabled)
+    assert(cfg.organization.resolve_dir("/data/torrents", "movies")? == "/data/torrents/Films")
+    assert(cfg.organization.resolve_dir("/data/torrents", "anime")? == "/data/torrents/Shows/Anime")
+    assert(cfg.ranking.seeders == 55.0)
+    assert(cfg.ranking.dead_penalty == 2000.0)
+}
+
+test "yaml config parses seed caps and on_complete hook" {
+    let raw = """
+max_seed_ratio: 2.5
+max_seed_minutes: 180
+on_complete: "echo done {name}"
+"""
+    let cfg = parse_yaml_config("/home/.tork", raw)
+    assert(cfg.max_seed_ratio == 2.5)
+    assert(cfg.max_seed_minutes == 180)
+    assert(cfg.on_complete == "echo done {name}")
+}
+
+test "watch history records, updates order, and auto-clears finished titles" {
+    provide { std.sys.MemFs } {
+        let dir = "/cfg"
+        let h1 = record_watch_progress(dir, WatchEntry {
+            key: "ep1",
+            title: "Episode 1",
+            path: "/dl/ep1.mp4",
+            position_secs: 420,
+            duration_secs: 1800,
+            updated_at: 100,
+        })
+        assert(h1.items.len() == 1)
+        assert(h1.items[0].position_secs == 420)
+
+        let h2 = record_watch_progress(dir, WatchEntry {
+            key: "ep2",
+            title: "Episode 2",
+            path: "/dl/ep2.mp4",
+            position_secs: 90,
+            duration_secs: 1800,
+            updated_at: 200,
+        })
+        assert(h2.items.len() == 2)
+        assert(h2.items[0].key == "ep2")
+
+        // >= 95% watched removes the entry from Continue Watching.
+        let h3 = record_watch_progress(dir, WatchEntry {
+            key: "ep1",
+            title: "Episode 1",
+            path: "/dl/ep1.mp4",
+            position_secs: 1750,
+            duration_secs: 1800,
+            updated_at: 300,
+        })
+        assert(h3.items.len() == 1)
+        assert(h3.items[0].key == "ep2")
+    }
+}

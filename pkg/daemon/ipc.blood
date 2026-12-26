@@ -1,0 +1,153 @@
+/// UNIX-domain-socket JSON RPC protocol allowing CLI, TUI, and Web UI to share
+/// one persistent live btorrent session without lock collisions.
+namespace daemon
+
+pub const SOCKET_NAME: str = "blood.sock"
+const MAX_IPC_FRAME_BYTES: u64 = 1024 * 1024
+
+@derive(Eq, Show, std.Json)
+pub struct IpcRequest {
+    pub op: str
+    pub target: str = ""
+    pub title: str = ""
+    pub category: str = ""
+    pub hash: str = ""
+    pub down_limit: i64 = -1
+    pub up_limit: i64 = -1
+    pub file_index: i64 = -1
+    pub file_priority: i64 = -1
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcFile {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    pub verified: u64
+    pub priority: u8
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcPeer {
+    pub address: str
+    pub client: str
+    pub download_rate: u64
+    pub upload_rate: u64
+    pub seed: bool
+    pub encrypted: bool
+    pub choked: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcTransfer {
+    pub info_hash: str
+    pub name: str
+    pub magnet: str
+    pub state: str
+    pub progress_ppm: u32
+    pub total_done: u64
+    pub total_wanted: u64
+    pub download_rate: u64
+    pub upload_rate: u64
+    pub peers: u32
+    pub seeds: u32
+    pub paused: bool
+    pub save_path: str
+    pub piece_bar: Vec<u8> = []
+    pub peers_list: Vec<IpcPeer> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcResponse {
+    pub ok: bool
+    pub message: str = ""
+    pub pid: u32 = 0
+    pub version: str = ""
+    pub down_limit: i64 = 0
+    pub up_limit: i64 = 0
+    pub transfers: Vec<IpcTransfer> = []
+    pub files: Vec<IpcFile> = []
+}
+
+/// Returns the UNIX socket path `<config_dir>/session/blood.sock`.
+pub fn ipc_socket_path(config_dir: str) -> str {
+    std.path.join(std.path.join(config_dir, "session"), SOCKET_NAME)
+}
+
+/// Sends one JSON RPC request over a connected UNIX socket fd and reads the
+/// matching JSON RPC response.
+pub fn ipc_roundtrip_fd(fd: std.os.Fd, req: IpcRequest) -> Option<IpcResponse> needs { std.sys.Net } {
+    let payload = "${std.json.encode(req)}\n"
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str(payload))).ok()?
+    let _ = (try std.sys.Net.shutdown_write(fd)).ok()
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n = (try std.sys.Net.recv_upto(fd, mut rx, 65536)).ok() ?? 0
+        if n == 0 || rx.len() >= MAX_IPC_FRAME_BYTES { break }
+    }
+    let text = (try rx.to_str()).ok()?
+    (try std.json.decode<IpcResponse>(text.trim())).ok()
+}
+
+/// Reads one newline-terminated or EOF-terminated JSON RPC request from `fd`.
+pub fn ipc_read_request(fd: std.os.Fd) -> Option<IpcRequest> needs { std.sys.Net } {
+    // On BSD/macOS, accept() on a non-blocking listener inherits O_NONBLOCK.
+    // Switch the accepted stream to blocking so multi-packet reads/writes never
+    // silently truncate at the kernel 8 KiB AF_UNIX buffer boundary.
+    let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
+    let rx = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let n = (try std.sys.Net.recv_upto(fd, mut rx, 16384)).ok() ?? 0
+        if n == 0 || rx.len() >= MAX_IPC_FRAME_BYTES { break }
+        if (try rx.to_str()).ok() is .Some(s) {
+            if s.contains("\n") { break }
+        }
+    }
+    let text = (try rx.to_str()).ok()?
+    (try std.json.decode<IpcRequest>(text.trim())).ok()
+}
+
+/// Writes one JSON RPC response to `fd`.
+pub fn ipc_write_response(fd: std.os.Fd, resp: IpcResponse) -> bool needs { std.sys.Net } {
+    let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
+    let payload = "${std.json.encode(resp)}\n"
+    let ok = (try std.sys.Net.send(fd, std.bytes.of_str(payload))).is_ok()
+    let _ = (try std.sys.Net.shutdown_write(fd)).ok()
+    ok
+}
+
+/// Connects to the running daemon socket at `socket_path` and executes `req`.
+pub fn ipc_call(socket_path: str, req: IpcRequest) -> Option<IpcResponse> needs { std.sys.Unix, std.sys.Net } {
+    let fd = (try std.sys.Unix.connect(socket_path)).ok()?
+    defer std.sys.Net.close_quiet(move fd)
+    ipc_roundtrip_fd(fd, req)
+}
+
+/// Ensures a background `tork-blood daemon` is listening on `socket_path`,
+/// spawning it detached via `/bin/sh -c "nohup ... >/dev/null 2>&1 &"` if not
+/// yet running and waiting briefly until the socket answers `status`.
+pub fn ensure_daemon_running(
+    exe_path: str,
+    socket_path: str,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if ipc_call(socket_path, IpcRequest { op: "status" }) is .Some(r) {
+        if r.ok { return true }
+    }
+    if exe_path.trim().is_empty() { return false }
+    let quoted = shell_quote(exe_path)
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "nohup ${quoted} daemon >/dev/null 2>&1 &")
+    let _ = (try std.sys.Process.run_status(cmd)).ok()
+
+    let start = std.sys.Clock.now()
+    let max_wait: u64 = 2_500_000_000
+    loop {
+        if ipc_call(socket_path, IpcRequest { op: "status" }) is .Some(r) {
+            if r.ok { return true }
+        }
+        if std.sys.Clock.now() - start >= max_wait { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    false
+}

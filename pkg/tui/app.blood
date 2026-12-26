@@ -1,0 +1,1348 @@
+/// Native Blood interactive TUI for tork — cozy cat identity paired with
+/// Ratatui-inspired rounded panels, 24-bit TrueColor, LineGauge progress rails,
+/// dual-row throughput sparklines, live torrent inspector (overview/peers/files),
+/// and 12 FPS synchronized-output animations.
+namespace tui
+
+const MAX_CONTENT_WIDTH: u64 = 122
+
+@derive(Copy, Eq, Show)
+pub enum Screen {
+    Home,
+    Results,
+    Downloads,
+    Sources,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortMode {
+    Relevance,
+    Seeders,
+    Size,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InspectorTab {
+    Overview,
+    Peers,
+    Files,
+}
+
+pub fn InspectorTab.next(t: InspectorTab) -> InspectorTab {
+    match t {
+        .Overview => .Peers,
+        .Peers => .Files,
+        .Files => .Overview,
+    }
+}
+
+pub fn SortMode.label(m: SortMode) -> str {
+    match m {
+        .Relevance => "score",
+        .Seeders => "seeders",
+        .Size => "size",
+    }
+}
+
+pub fn SortMode.next(m: SortMode) -> SortMode {
+    match m {
+        .Relevance => .Seeders,
+        .Seeders => .Size,
+        .Size => .Relevance,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char(u8),
+    Enter,
+    Backspace,
+    Tab,
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Esc,
+    CtrlC,
+    CtrlD,
+    CtrlU,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    None,
+    SubmitSearch,
+    QueueSelected,
+    StreamSelected,
+    CopyMagnetSelected,
+    TogglePauseSelected,
+    RemoveSelected,
+    RefreshDaemon,
+    LoadSelectedFiles,
+    Quit,
+}
+
+pub struct App {
+    pub version: str
+    pub config: config.Config
+    pub screen: Screen = .Home
+    pub query: str = ""
+    pub typing: bool = true
+    pub searching: bool = false
+    pub menu_focused: bool = false
+    pub menu_cursor: u64 = 0
+    pub results: Vec<search.ScoredResult> = []
+    pub visible: Vec<u64> = []
+    pub outcomes: Vec<fetch.SourceOutcome> = []
+    pub state: config.State = config.State.new()
+    pub live_transfers: Vec<daemon.IpcTransfer> = []
+    pub daemon_live: bool = false
+    pub daemon_miss_streak: u64 = 0
+    pub down_history: Vec<u64> = []
+    pub up_history: Vec<u64> = []
+    pub cursor: u64 = 0
+    pub hide_zero: bool = false
+    pub sort_mode: SortMode = .Relevance
+    pub inspector_tab: InspectorTab = .Overview
+    pub selected_files: Vec<daemon.IpcFile> = []
+    pub selected_files_hash: str = ""
+    pub tick: u64 = 0
+    pub status_msg: str = ""
+    pub toast_ttl: u64 = 0
+}
+
+pub fn App.new(version: str, move config: config.Config, move st: config.State) -> App {
+    App {
+        version: version.clone(),
+        config: move config,
+        state: move st,
+    }
+}
+
+pub fn App.set_toast(mut a: App, msg: str) {
+    a.status_msg = msg.clone()
+    a.toast_ttl = 36 // ~3s at 80ms/tick
+}
+
+pub fn App.advance_tick(mut a: App) {
+    a.tick += 1
+    if a.toast_ttl > 0 {
+        a.toast_ttl -= 1
+        if a.toast_ttl == 0 {
+            a.status_msg = ""
+        }
+    }
+}
+
+/// Adaptive frame pacing: 80ms (~12.5 FPS) whenever animations or live
+/// transfers are active, relaxing to 250ms on static screens for near-0% CPU.
+pub fn App.poll_interval_ns(a: App) -> u64 {
+    if a.searching || a.toast_ttl > 0 || a.screen == .Home {
+        return 80_000_000
+    }
+    if a.daemon_live {
+        for t in a.live_transfers {
+            if !t.paused && t.state != "done" && t.state != "seeding" {
+                return 80_000_000
+            }
+        }
+        if a.screen == .Downloads && a.live_transfers.is_empty() {
+            return 160_000_000 // gentle sleeping-cat animation
+        }
+    }
+    250_000_000
+}
+
+/// Replaces the results list and rebuilds visible indices according to the
+/// current sort & zero-seeder filter.
+pub fn App.set_results(mut a: App, move results: Vec<search.ScoredResult>, move outcomes: Vec<fetch.SourceOutcome>) {
+    a.results = move results
+    a.outcomes = move outcomes
+    a.cursor = 0
+    a.rebuild_visible()
+    a.screen = .Results
+    a.typing = false
+    a.searching = false
+    a.menu_focused = false
+}
+
+pub fn App.rebuild_visible(mut a: App) {
+    let idx: Vec<u64> = []
+    for i in 0..a.results.len() {
+        if a.hide_zero && a.results[i].result.known_seeders && a.results[i].result.seeders <= 0 {
+            continue
+        }
+        idx.push(i)
+    }
+    match a.sort_mode {
+        .Relevance => (),
+        .Seeders => idx.sort_by { x, y =>
+            let sx = a.results[x].result.seeders
+            let sy = a.results[y].result.seeders
+            if sx > sy { .Less } else if sx < sy { .Greater } else { .Equal }
+        },
+        .Size => idx.sort_by { x, y =>
+            let sx = a.results[x].result.size
+            let sy = a.results[y].result.size
+            if sx > sy { .Less } else if sx < sy { .Greater } else { .Equal }
+        },
+    }
+    a.visible = move idx
+    if a.visible.is_empty() {
+        a.cursor = 0
+    } else if a.cursor >= a.visible.len() {
+        a.cursor = a.visible.len() - 1
+    }
+}
+
+priv fn App.home_menu_len(a: App) -> u64 {
+    if a.results.is_empty() { 2 } else { 3 }
+}
+
+priv fn App.home_menu_screen(a: App, idx: u64) -> Screen {
+    match idx {
+        0 => .Downloads,
+        1 => .Sources,
+        _ => if !a.results.is_empty() { .Results } else { .Downloads },
+    }
+}
+
+/// Pure key event reducer returning an optional high-level side-effect Action.
+pub fn App.handle_key(mut a: App, key: Key) -> Action {
+    match key {
+        .CtrlC => return .Quit,
+        .CtrlD => {
+            a.screen = .Downloads
+            a.typing = false
+            a.menu_focused = false
+            a.cursor = 0
+            return .RefreshDaemon
+        }
+        _ => (),
+    }
+
+    if a.screen == .Home {
+        if a.menu_focused {
+            let n = a.home_menu_len()
+            match key {
+                .Up | .Char('k') => {
+                    if a.menu_cursor > 0 {
+                        a.menu_cursor -= 1
+                    } else {
+                        a.menu_focused = false
+                        a.typing = true
+                    }
+                    return .None
+                }
+                .Down | .Char('j') => {
+                    if a.menu_cursor + 1 < n { a.menu_cursor += 1 }
+                    return .None
+                }
+                .Tab => {
+                    if a.menu_cursor + 1 < n {
+                        a.menu_cursor += 1
+                    } else {
+                        a.menu_focused = false
+                        a.typing = true
+                    }
+                    return .None
+                }
+                .Enter => {
+                    a.screen = a.home_menu_screen(a.menu_cursor)
+                    a.menu_focused = false
+                    a.typing = false
+                    a.cursor = 0
+                    if a.screen == .Downloads { return .RefreshDaemon }
+                    return .None
+                }
+                .Esc => {
+                    a.menu_focused = false
+                    a.typing = true
+                    return .None
+                }
+                .Char('q') => return .Quit,
+                .Char(b) if b >= 32 && b < 127 => {
+                    a.menu_focused = false
+                    a.typing = true
+                    let buf = std.bytes.Bytes.with_capacity(a.query.len() + 1)
+                    buf.push_str(a.query)
+                    buf.push_byte(b)
+                    if (try buf.to_str()).ok() is .Some(next_q) { a.query = next_q }
+                    return .None
+                }
+                .Backspace => {
+                    a.menu_focused = false
+                    a.typing = true
+                    if !a.query.is_empty() {
+                        let prev = a.query.floor_char_boundary(a.query.len() - 1)
+                        a.query = a.query[0..prev].clone()
+                    }
+                    return .None
+                }
+                _ => return .None,
+            }
+        }
+
+        // Home search input focused
+        match key {
+            .Esc => {
+                if !a.query.is_empty() {
+                    a.query = ""
+                } else if !a.results.is_empty() {
+                    a.screen = .Results
+                    a.typing = false
+                }
+                return .None
+            }
+            .Enter => {
+                if !a.query.trim().is_empty() {
+                    return .SubmitSearch
+                }
+                return .None
+            }
+            .Backspace => {
+                if !a.query.is_empty() {
+                    let prev = a.query.floor_char_boundary(a.query.len() - 1)
+                    a.query = a.query[0..prev].clone()
+                }
+                return .None
+            }
+            .CtrlU => {
+                a.query = ""
+                return .None
+            }
+            .Down | .Tab => {
+                a.menu_focused = true
+                a.typing = false
+                a.menu_cursor = 0
+                return .None
+            }
+            .Char(b) if b >= 32 && b < 127 => {
+                let buf = std.bytes.Bytes.with_capacity(a.query.len() + 1)
+                buf.push_str(a.query)
+                buf.push_byte(b)
+                if (try buf.to_str()).ok() is .Some(next_q) {
+                    a.query = next_q
+                }
+                return .None
+            }
+            _ => return .None,
+        }
+    }
+
+    // Non-home screens (Results, Downloads, Sources)
+    let list_len = match a.screen {
+        .Results => a.visible.len(),
+        .Downloads => if a.daemon_live { a.live_transfers.len() } else { a.state.entries.len() },
+        .Sources => a.outcomes.len(),
+        .Home => 0,
+    }
+
+    match key {
+        .Char('q') => return .Quit,
+        .Char('/') | .Esc => {
+            a.screen = .Home
+            a.typing = true
+            a.menu_focused = false
+            return .None
+        }
+        .Tab => {
+            a.screen = match a.screen {
+                .Home => .Results,
+                .Results => .Downloads,
+                .Downloads => .Sources,
+                .Sources => .Home,
+            }
+            a.typing = a.screen == .Home
+            a.menu_focused = false
+            a.cursor = 0
+            if a.screen == .Downloads { return .RefreshDaemon }
+            return .None
+        }
+        .Up | .Char('k') => {
+            if a.cursor > 0 {
+                a.cursor -= 1
+                if a.screen == .Downloads && a.inspector_tab == .Files { return .LoadSelectedFiles }
+            }
+            return .None
+        }
+        .Down | .Char('j') => {
+            if list_len > 0 && a.cursor + 1 < list_len {
+                a.cursor += 1
+                if a.screen == .Downloads && a.inspector_tab == .Files { return .LoadSelectedFiles }
+            }
+            return .None
+        }
+        .Char('g') => {
+            a.cursor = 0
+            if a.screen == .Downloads && a.inspector_tab == .Files { return .LoadSelectedFiles }
+            return .None
+        }
+        .Char('G') => {
+            if list_len > 0 { a.cursor = list_len - 1 }
+            if a.screen == .Downloads && a.inspector_tab == .Files { return .LoadSelectedFiles }
+            return .None
+        }
+        .PageUp => {
+            a.cursor = if a.cursor >= 10 { a.cursor - 10 } else { 0 }
+            if a.screen == .Downloads && a.inspector_tab == .Files { return .LoadSelectedFiles }
+            return .None
+        }
+        .PageDown => {
+            if list_len > 0 { a.cursor = min_u64(a.cursor + 10, list_len - 1) }
+            if a.screen == .Downloads && a.inspector_tab == .Files { return .LoadSelectedFiles }
+            return .None
+        }
+        .Char('o') if a.screen == .Results => {
+            a.sort_mode = a.sort_mode.next()
+            a.rebuild_visible()
+            a.set_toast("sorted by ${a.sort_mode.label()}")
+            return .None
+        }
+        .Char('z') if a.screen == .Results => {
+            a.hide_zero = !a.hide_zero
+            a.rebuild_visible()
+            a.set_toast(if a.hide_zero { "hiding dead swarms" } else { "showing all swarms" })
+            return .None
+        }
+        .Enter | .Char('d') if a.screen == .Results => return .QueueSelected,
+        .Char('s') if a.screen == .Results || a.screen == .Downloads => return .StreamSelected,
+        .Char('y') | .Char('c') if a.screen == .Results || a.screen == .Downloads => return .CopyMagnetSelected,
+        .Char('p') if a.screen == .Downloads => return .TogglePauseSelected,
+        .Char('x') if a.screen == .Downloads => return .RemoveSelected,
+        .Char('r') if a.screen == .Downloads => return .RefreshDaemon,
+        .Char('i') | .Right | .Left if a.screen == .Downloads => {
+            a.inspector_tab = a.inspector_tab.next()
+            if a.inspector_tab == .Files { return .LoadSelectedFiles }
+            if a.inspector_tab == .Peers { return .RefreshDaemon }
+            return .None
+        }
+        .Char('f') if a.screen == .Downloads => {
+            a.inspector_tab = if a.inspector_tab == .Files { .Overview } else { .Files }
+            if a.inspector_tab == .Files { return .LoadSelectedFiles }
+            return .None
+        }
+        _ => .None,
+    }
+}
+
+/// Renders one complete synchronized-output terminal frame for `width x height`.
+pub fn App.render(a: App, width: u64, height: u64) -> str {
+    let tw = if width < 48 { 100 } else { width }
+    let th = if height < 14 { 30 } else { height }
+    let cw = content_width(tw)
+    let margin = if tw > cw { repeat_str(" ", (tw - cw) / 2) } else { "" }
+    let body_h = if a.screen == .Home {
+        if th > 2 { th - 2 } else { 1 }
+    } else {
+        if th > 4 { th - 4 } else { 1 }
+    }
+
+    let body_lines: Vec<str> = match a.screen {
+        .Home => render_home_body(a, cw, body_h, th),
+        .Results => render_results_body(a, cw, body_h),
+        .Downloads => render_downloads_body(a, cw, body_h),
+        .Sources => render_sources_body(a, cw, body_h),
+    }
+
+    let out = std.bytes.Bytes.with_capacity(12288)
+    out.push_str(SYNC_BEGIN)
+    out.push_str(HOME_CURSOR)
+
+    // Non-home screens get the Ratatui-style tab pill header + subtle hairline.
+    if a.screen != .Home {
+        out.push_str("${margin}${render_top_nav(a, cw)}${CLEAR_EOL}\r\n")
+        out.push_str("${margin}${C_RULE}${repeat_str("─", cw)}${RESET}${CLEAR_EOL}\r\n")
+    }
+
+    for row_i in 0..body_h {
+        let line = if row_i < body_lines.len() { body_lines[row_i].clone() } else { "" }
+        out.push_str("${margin}${line}${CLEAR_EOL}\r\n")
+    }
+
+    // Pinned bottom hairline + keycap strip (or animated toast).
+    out.push_str("${margin}${C_RULE}${repeat_str("─", cw)}${RESET}${CLEAR_EOL}\r\n")
+    let footer = if !a.status_msg.is_empty() {
+        let glyph = if a.searching { "${C_CYAN}${braille_spinner(a.tick)}${RESET}" } else { "${C_BRAND}✦${RESET}" }
+        "${glyph} ${C_FG_BOLD}${a.status_msg}${RESET}"
+    } else {
+        footer_hints(a.screen)
+    }
+    let tail = if a.screen == .Home { a.activity_chip() } else { "" }
+    out.push_str("${margin}${footer_line(footer, tail, cw)}${CLEAR_EOL}${CLEAR_BELOW}${SYNC_END}")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn render_top_nav(a: App, cw: u64) -> str {
+    let tab_res = nav_pill("results", a.screen == .Results)
+    let dl_n = if a.daemon_live { a.live_transfers.len() } else { a.state.entries.len() }
+    let dl_lbl = if dl_n > 0 { "downloads (${dl_n})" } else { "downloads" }
+    let tab_dl = nav_pill(dl_lbl, a.screen == .Downloads)
+    let tab_src = nav_pill("sources", a.screen == .Sources)
+
+    let ctx_tail = if a.screen == .Results && !a.query.is_empty() {
+        "  ${C_FAINT}·${RESET} ${C_DIM}${truncate_cols(a.query, 28)}${RESET}"
+    } else {
+        ""
+    }
+    let left = "${C_BRAND}${BOLD}tork${RESET}  ${tab_res} ${tab_dl} ${tab_src}${ctx_tail}"
+    let right = a.activity_chip()
+    if right.is_empty() { return left }
+    let lw = visible_width(left)
+    let rw = visible_width(right)
+    let gap = if cw > lw + rw + 2 { repeat_str(" ", cw - lw - rw) } else { "  " }
+    "${left}${gap}${right}"
+}
+
+priv fn nav_pill(label: str, active: bool) -> str {
+    if active {
+        "${C_PILL_ACTIVE} ${label} ${RESET}"
+    } else {
+        "${C_DIM} ${label} ${RESET}"
+    }
+}
+
+priv fn render_home_body(a: App, cw: u64, body_h: u64, th: u64) -> Vec<str> {
+    let field_w = min_u64(56, if cw > 8 { cw } else { 8 })
+    let inner_w = if field_w > 4 { field_w - 4 } else { 4 }
+    let border_col = if a.searching { C_CYAN } else if a.menu_focused { C_RULE } else { C_BORDER_FOCUS }
+
+    let q_disp = if a.searching {
+        let sp = braille_spinner(a.tick)
+        let msg = truncate_cols("fetching \"${a.query}\" across 4 sources…", if inner_w > 3 { inner_w - 3 } else { 12 })
+        "${C_CYAN}${sp}${RESET} ${C_FG}${msg}${RESET}"
+    } else if a.query.is_empty() {
+        let ph = truncate_cols("search or paste a magnet / infohash", if inner_w > 3 { inner_w - 3 } else { 10 })
+        let cur = if !a.menu_focused && (a.tick / 6) % 2 == 0 { "${C_BRAND}▏${RESET}" } else { "" }
+        "${cur}${C_FAINT}${ph}${RESET}"
+    } else {
+        let vis = truncate_cols(a.query, if inner_w > 4 { inner_w - 4 } else { 10 })
+        let cur = if !a.menu_focused {
+            if (a.tick / 6) % 2 == 0 { "${C_BRAND}▋${RESET}" } else { "${C_BRAND2}▎${RESET}" }
+        } else {
+            ""
+        }
+        "${C_FG_BOLD}${vis}${cur}${RESET}"
+    }
+
+    let prompt = if a.searching { "${C_CYAN}❯ ${RESET}" } else { "${C_BRAND}❯ ${RESET}" }
+    let mid_content = pad_right_vis("${prompt}${q_disp}", inner_w)
+    let field_top = "${border_col}╭${repeat_str("─", inner_w + 2)}╮${RESET}"
+    let field_mid = "${border_col}│${RESET} ${mid_content} ${border_col}│${RESET}"
+    let field_bot = "${border_col}╰${repeat_str("─", inner_w + 2)}╯${RESET}"
+
+    // Cozy destination menu (Downloads + Sources + optional Back to Results — NO linux isos)
+    let dl_summary = a.downloads_summary()
+    let src_summary = "4 active · knaben, nyaa, tpb, yts"
+    let menu_rows: Vec<(str, str)> = [
+        ("downloads", dl_summary),
+        ("sources", src_summary),
+    ]
+    if !a.results.is_empty() {
+        menu_rows.push(("back to results", a.query.clone()))
+    }
+    let menu_w: u64 = 56
+    let menu_lines: Vec<str> = []
+    for i in 0..menu_rows.len() {
+        let name = pad_right_vis(menu_rows[i].0, 16)
+        let desc = truncate_cols(menu_rows[i].1, 36)
+        if a.menu_focused && i == a.menu_cursor {
+            let arrow = if (a.tick / 4) % 2 == 0 { "▸ " } else { "→ " }
+            menu_lines.push("${C_BRAND}${arrow}${RESET}${C_FG_BOLD}${name}${RESET} ${C_DIM}${desc}${RESET}")
+        } else {
+            menu_lines.push("  ${C_DIM}${name}${RESET} ${C_FAINT}${desc}${RESET}")
+        }
+    }
+
+    let hero: Vec<(str, u64)> = []
+    if th < 24 || cw < 44 {
+        hero.push(("${C_BRAND}${BOLD}tork${RESET}  ${C_DIM}/ᐠ｡ꞈ｡ᐟ\\${RESET}", 14))
+        hero.push(("", 0))
+    } else {
+        for cl in home_cat_lines(a.tick, a.searching) {
+            hero.push((cl.clone(), 7))
+        }
+        hero.push(("", 0))
+        let logo = shimmer_logo_lines(a.tick)
+        hero.push((logo.0, 15))
+        hero.push((logo.1, 15))
+        hero.push(("", 0))
+        hero.push(("${C_DIM}you name it, the cat fetches it${RESET}", 31))
+        hero.push(("", 0))
+    }
+    hero.push((field_top, inner_w + 4))
+    hero.push((field_mid, inner_w + 4))
+    hero.push((field_bot, inner_w + 4))
+    hero.push(("", 0))
+    for ml in move menu_lines {
+        hero.push((ml, menu_w))
+    }
+
+    let out: Vec<str> = []
+    let top_pad = if body_h > hero.len() { (body_h - hero.len()) / 2 } else { 0 }
+    for _ in 0..top_pad { out.push("") }
+    for item in hero {
+        let left_pad = if cw > item.1 { repeat_str(" ", (cw - item.1) / 2) } else { "" }
+        out.push("${left_pad}${item.0}")
+    }
+    out
+}
+
+priv fn render_results_body(a: App, cw: u64, body_h: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if a.visible.is_empty() {
+        out.push("")
+        out.push(box_top("${C_DIM}results${RESET}", "${C_FAINT}0 matches${RESET}", cw, false))
+        out.push(box_row("${C_DIM}no matching releases — try pressing ${C_BRAND2}z${C_DIM} to show all swarms or ${C_BRAND2}/${C_DIM} for a new search${RESET}", cw, false))
+        out.push(box_bot(cw, false))
+        return out
+    }
+
+    let show_detail = body_h >= 12
+    let detail_h: u64 = if show_detail { 5 } else { 0 }
+    let table_box_h = if body_h > detail_h + 1 { body_h - detail_h - 1 } else { body_h }
+    let max_rows = if table_box_h > 3 { table_box_h - 3 } else { 1 }
+
+    let z_lbl = if a.hide_zero { "hide dead" } else { "all swarms" }
+    let pos_lbl = "${a.cursor + 1}/${a.visible.len()}"
+    let left_t = "${C_FG_BOLD}results${RESET} ${C_FAINT}·${RESET} ${C_DIM}${a.visible.len()} found${RESET}"
+    let right_t = "${C_DIM}sort:${C_BRAND2}${a.sort_mode.label()}${RESET} ${C_FAINT}·${RESET} ${C_DIM}${z_lbl}${RESET} ${C_FAINT}· ${pos_lbl}${RESET}"
+    out.push(box_top(left_t, right_t, cw, true))
+
+    // Exact edge-to-edge width inside flush box (cw - 2):
+    // 4 ("▎ ● ") + title_w + 1 + 9 + 1 + 6 + 1 + 6 + 1 + 5 + 1 + 8 + 1 = 44 + title_w
+    let title_w = if cw > 62 { cw - 46 } else { 16 }
+
+    // Column header row (4 leading spaces match "▎ ● ")
+    let hdr = "    ${C_FAINT}${pad_right_vis("TITLE", title_w)} ${pad_left_vis("SIZE", 9)} ${pad_left_vis("SEEDS", 6)} ${pad_left_vis("LEECH", 6)} ${pad_right_vis("QUAL", 5)} ${pad_right_vis("SOURCE", 8)} ${RESET}"
+    out.push(box_row_flush(hdr, cw, true))
+
+    let start = if a.cursor >= max_rows { a.cursor - max_rows + 1 } else { 0 }
+    let shown: u64 = 0
+    for idx in start..a.visible.len() {
+        if shown >= max_rows { break }
+        let item = a.results[a.visible[idx]]
+        let selected = idx == a.cursor
+        let title = pad_right_vis(truncate_cols(item.result.title, title_w), title_w)
+        let size_s = pad_left_vis(core.format_bytes(item.result.size), 9)
+        let seed_s = pad_left_vis("↑${item.result.seeders}", 6)
+        let leech_s = pad_left_vis("↓${item.result.leechers}", 6)
+        let res_s = pad_right_vis(item.tags.resolution.label(), 5)
+        let prov = item.result.provider
+
+        if selected {
+            let prov_p = pad_right_vis(prov, 8)
+            let row = "${C_BRAND}▎${RESET}${C_SEL_BG} ● ${title} ${size_s} ${C_GREEN}${C_SEL_BG_ONLY}${seed_s}${C_SEL_BG} ${C_ROSE}${C_SEL_BG_ONLY}${leech_s}${C_SEL_BG} ${C_CYAN}${C_SEL_BG_ONLY}${res_s}${C_SEL_BG} ${prov_p} ${RESET}"
+            out.push(box_row_flush(row, cw, true))
+        } else {
+            let dot = health_dot(item.result.seeders)
+            let p_tag = pad_right_vis(provider_colored(prov), 8)
+            let row = "  ${dot} ${C_FG}${title}${RESET} ${C_DIM}${size_s}${RESET} ${C_GREEN}${seed_s}${RESET} ${C_ROSE}${leech_s}${RESET} ${C_CYAN}${res_s}${RESET} ${p_tag}"
+            out.push(box_row_flush(row, cw, true))
+        }
+        shown += 1
+    }
+    while shown < max_rows {
+        out.push(box_row("", cw, true))
+        shown += 1
+    }
+    out.push(box_bot(cw, true))
+
+    // Selected Release Inspector Card (full untruncated title + swarm ratio bar)
+    if show_detail && a.cursor < a.visible.len() {
+        let sel = a.results[a.visible[a.cursor]]
+        let r = sel.result
+        let total_sl = max_u64(1, (if r.seeders > 0 { r.seeders.to_u64() } else { 0 }) + (if r.leechers > 0 { r.leechers.to_u64() } else { 0 }))
+        let seed_ppm = if r.seeders > 0 { ((r.seeders.to_u64() * 1_000_000) / total_sl).to_u32() } else { 0u32 }
+        let ratio_bar = render_line_gauge(seed_ppm, 16, "done", a.tick, GaugeFlags {})
+        let full_t = truncate_cols(r.title, if cw > 10 { cw - 8 } else { 30 })
+
+        out.push(box_top("${C_BRAND}release${RESET}", "${provider_colored(r.provider)} ${C_FAINT}·${RESET} ${C_DIM}${core.format_bytes(r.size)}${RESET}", cw, false))
+        out.push(box_row("${C_FG_BOLD}${full_t}${RESET}", cw, false))
+        let res_tag = if !sel.tags.resolution.label().is_empty() { "${C_CYAN}${sel.tags.resolution.label()}${RESET}" } else { "${C_FAINT}—${RESET}" }
+        let meta = "${C_DIM}swarm${RESET} ${ratio_bar} ${C_GREEN}${r.seeders} seeds${RESET} ${C_FAINT}/${RESET} ${C_ROSE}${r.leechers} leech${RESET}   ${C_DIM}quality${RESET} ${res_tag}   ${C_FAINT}enter download · s play · y copy${RESET}"
+        out.push(box_row(meta, cw, false))
+        out.push(box_bot(cw, false))
+    }
+    out
+}
+
+priv fn render_downloads_body(a: App, cw: u64, body_h: u64) -> Vec<str> {
+    let empty_list = if a.daemon_live { a.live_transfers.is_empty() } else { a.state.entries.is_empty() }
+    if empty_list {
+        let block = sleeping_cat_lines(a.tick)
+        block.push(("", 0))
+        block.push(("${C_FG}nothing downloading yet${RESET}", 23))
+        block.push(("${C_FAINT}press ${C_BRAND2}/${C_FAINT} to search or paste a magnet${RESET}", 35))
+        let out: Vec<str> = []
+        let top_pad = if body_h > block.len() { (body_h - block.len()) / 2 } else { 0 }
+        for _ in 0..top_pad { out.push("") }
+        for row in block {
+            let lp = if cw > row.1 { repeat_str(" ", (cw - row.1) / 2) } else { "" }
+            out.push("${lp}${row.0}")
+        }
+        return out
+    }
+
+    let out: Vec<str> = []
+
+    // 1) Aggregate telemetry & 2-row smooth throughput sparkline card
+    let total_down: u64 = 0
+    let total_up: u64 = 0
+    let total_peers: u32 = 0
+    let active_cnt: u64 = 0
+    let done_cnt: u64 = 0
+    if a.daemon_live {
+        for t in a.live_transfers {
+            total_down += t.download_rate
+            total_up += t.upload_rate
+            total_peers += t.peers
+            if t.state == "done" || t.state == "seeding" { done_cnt += 1 }
+            else if !t.paused { active_cnt += 1 }
+        }
+    }
+    let peak_down: u64 = 0
+    for s in a.down_history { if s > peak_down { peak_down = s } }
+
+    let show_telemetry = body_h >= 16
+    let show_inspector = body_h >= 14
+
+    if show_telemetry {
+        let spark_w = min_u64(36, if cw > 56 { cw - 52 } else { 16 })
+        let dual = render_dual_sparkline(a.down_history, spark_w)
+        let peak_lbl = if peak_down > 0 { "peak ${core.format_rate(peak_down)}" } else { "idle" }
+        let live_badge = if a.daemon_live {
+            if active_cnt > 0 { "${C_CYAN}${braille_spinner(a.tick)} live${RESET}" } else { "${C_GREEN}● live${RESET}" }
+        } else {
+            "${C_AMBER}○ saved${RESET}"
+        }
+        out.push(box_top("${C_DIM}throughput${RESET}", "${live_badge} ${C_FAINT}· ${peak_lbl}${RESET}", cw, false))
+
+        let stats_top = "${C_CYAN}↓ ${C_FG_BOLD}${pad_right_vis(core.format_rate(total_down), 11)}${RESET}  ${C_GREEN}↑ ${C_FG}${pad_right_vis(core.format_rate(total_up), 11)}${RESET}  ${C_DIM}peers ${C_FG}${total_peers}${RESET}"
+        let stats_bot = "${C_DIM}active ${C_CYAN}${active_cnt}${RESET}  ${C_FAINT}·${RESET}  ${C_DIM}done ${C_GREEN}${done_cnt}${RESET}  ${C_FAINT}·${RESET}  ${C_DIM}total ${C_FG}${if a.daemon_live { a.live_transfers.len() } else { a.state.entries.len() }}${RESET}"
+
+        let inner = if cw > 4 { cw - 4 } else { 40 }
+        let left_w = if inner > spark_w + 2 { inner - spark_w - 2 } else { 20 }
+        out.push(box_row("${pad_right_vis(stats_top, left_w)}  ${dual.0}", cw, false))
+        out.push(box_row("${pad_right_vis(stats_bot, left_w)}  ${dual.1}", cw, false))
+        out.push(box_bot(cw, false))
+    }
+
+    // 2) Transfers table panel (sleek LineGauge bars — NEVER touching full blocks!)
+    let tele_h: u64 = if show_telemetry { 4 } else { 0 }
+    let insp_h: u64 = if show_inspector { 7 } else { 0 }
+    let list_box_h = if body_h > tele_h + insp_h { body_h - tele_h - insp_h } else { 5 }
+    let max_rows = if list_box_h > 3 { list_box_h - 3 } else { 1 }
+
+    let total_items = if a.daemon_live { a.live_transfers.len() } else { a.state.entries.len() }
+    let safe_cur = if total_items > 0 { min_u64(a.cursor, total_items - 1) } else { 0 }
+    let start = if safe_cur >= max_rows { safe_cur - max_rows + 1 } else { 0 }
+
+    out.push(box_top(
+        "${C_FG_BOLD}transfers${RESET} ${C_FAINT}(${total_items})${RESET}",
+        "${C_DIM}${safe_cur + 1}/${total_items}${RESET}",
+        cw,
+        true,
+    ))
+
+    if a.daemon_live {
+        // Exact edge-to-edge width inside flush box (cw - 2):
+        // 4 ("▎ ⠋ ") + name_w + 1 + gauge_w + 1 + 6 + 1 + 10 + 1 + 4 + 1 + 7 + 1 = 37 + gauge_w + name_w
+        let gauge_w: u64 = if cw >= 96 { 18 } else { 12 }
+        let name_w = if cw > 55 + gauge_w { cw - 39 - gauge_w } else { 16 }
+
+        let hdr = "    ${C_FAINT}${pad_right_vis("NAME", name_w)} ${pad_right_vis("PROGRESS", gauge_w)} ${pad_left_vis("DONE", 6)} ${pad_left_vis("SPEED", 10)} ${pad_left_vis("PEER", 4)} ${pad_left_vis("ETA", 7)} ${RESET}"
+        out.push(box_row_flush(hdr, cw, true))
+
+        let shown: u64 = 0
+        for i in start..a.live_transfers.len() {
+            if shown >= max_rows { break }
+            let t = a.live_transfers[i]
+            let selected = i == safe_cur
+            let icon = transfer_icon(t.state, t.paused, a.tick)
+            let title = pad_right_vis(truncate_cols(t.name, name_w), name_w)
+            let gauge = render_line_gauge(t.progress_ppm, gauge_w, t.state, a.tick, GaugeFlags { paused: t.paused, selected })
+            let pct = pad_left_vis(format_pct_precise(t.progress_ppm), 6)
+            let rate = pad_left_vis(core.format_rate(t.download_rate), 10)
+            let peers = pad_left_vis("${t.peers}p", 4)
+            let eta = pad_left_vis(format_eta(t.total_done, t.total_wanted, t.download_rate, t.state, t.paused), 7)
+
+            if selected {
+                let row = "${C_BRAND}▎${RESET}${C_SEL_BG} ${icon}${C_SEL_BG} ${title} ${gauge} ${pct} ${rate} ${peers} ${eta} ${RESET}"
+                out.push(box_row_flush(row, cw, true))
+            } else {
+                let st_col = state_color(t.state, t.paused)
+                let rate_col = if t.download_rate > 0 { C_CYAN } else { C_FAINT }
+                let row = "  ${icon} ${C_FG}${title}${RESET} ${gauge} ${st_col}${pct}${RESET} ${rate_col}${rate}${RESET} ${C_DIM}${peers}${RESET} ${C_FAINT}${eta}${RESET}"
+                out.push(box_row_flush(row, cw, true))
+            }
+            shown += 1
+        }
+        while shown < max_rows {
+            out.push(box_row("", cw, true))
+            shown += 1
+        }
+    } else {
+        // 4 ("▎ ● ") + name_w + 1 + 8 + 1 + 10 + 1 = 25 + name_w
+        let name_w = if cw > 45 { cw - 27 } else { 18 }
+        let hdr = "    ${C_FAINT}${pad_right_vis("NAME", name_w)} ${pad_right_vis("STATE", 8)} ${pad_left_vis("SIZE", 10)} ${RESET}"
+        out.push(box_row_flush(hdr, cw, true))
+        let shown: u64 = 0
+        for i in start..a.state.entries.len() {
+            if shown >= max_rows { break }
+            let e = a.state.entries[i]
+            let selected = i == safe_cur
+            let title = pad_right_vis(truncate_cols(e.name, name_w), name_w)
+            let size_s = pad_left_vis(core.format_bytes(if e.length > 0 { e.length.to_u64() } else { 0 }), 10)
+            let st_txt = if e.done { "done" } else if e.paused { "paused" } else { "saved" }
+            if selected {
+                let row = "${C_BRAND}▎${RESET}${C_SEL_BG} ● ${title} ${pad_right_vis(st_txt, 8)} ${size_s} ${RESET}"
+                out.push(box_row_flush(row, cw, true))
+            } else {
+                let st_col = if e.done { C_GREEN } else if e.paused { C_AMBER } else { C_DIM }
+                let row = "  ${st_col}●${RESET} ${C_FG}${title}${RESET} ${st_col}${pad_right_vis(st_txt, 8)}${RESET} ${C_DIM}${size_s}${RESET}"
+                out.push(box_row_flush(row, cw, true))
+            }
+            shown += 1
+        }
+        while shown < max_rows {
+            out.push(box_row("", cw, true))
+            shown += 1
+        }
+    }
+    out.push(box_bot(cw, true))
+
+    // 3) Selected-Torrent Ratatui Inspector Panel (Overview | Peers | Files)
+    if show_inspector {
+        for iline in move render_inspector_panel(a, cw, safe_cur) {
+            out.push(move iline)
+        }
+    }
+    out
+}
+
+priv fn render_inspector_panel(a: App, cw: u64, safe_cur: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let t_ov = nav_pill("overview", a.inspector_tab == .Overview)
+    let t_pr = nav_pill("peers", a.inspector_tab == .Peers)
+    let t_fl = nav_pill("files", a.inspector_tab == .Files)
+    let tabs = "${t_ov}${t_pr}${t_fl}"
+
+    if !a.daemon_live || safe_cur >= a.live_transfers.len() {
+        out.push(box_top("${C_DIM}inspector${RESET}", tabs, cw, false))
+        if safe_cur < a.state.entries.len() {
+            let e = a.state.entries[safe_cur]
+            out.push(box_row("${C_FG_BOLD}${truncate_cols(e.name, if cw > 10 { cw - 8 } else { 30 })}${RESET}", cw, false))
+            out.push(box_row("${C_DIM}path${RESET} ${C_FG}${truncate_cols(e.download_dir, if cw > 16 { cw - 14 } else { 24 })}${RESET}", cw, false))
+            out.push(box_row("${C_FAINT}start daemon or press p/s to resume live telemetry${RESET}", cw, false))
+            out.push(box_row("", cw, false))
+            out.push(box_row("", cw, false))
+        }
+        out.push(box_bot(cw, false))
+        return out
+    }
+
+    let t = a.live_transfers[safe_cur]
+    let title_short = truncate_cols(t.name, if cw > 56 { cw - 52 } else { 18 })
+    out.push(box_top("${C_BRAND}inspector${RESET} ${C_FAINT}·${RESET} ${C_FG}${title_short}${RESET}", tabs, cw, false))
+
+    match a.inspector_tab {
+        .Overview => {
+            let pmap = render_piece_map_styled(t.piece_bar, t.state, t.paused, a.tick)
+            let done_s = core.format_bytes(t.total_done)
+            let want_s = if t.total_wanted > 0 { core.format_bytes(t.total_wanted) } else { "metadata…" }
+            let st_col = state_color(t.state, t.paused)
+            let st_lbl = if t.paused { "paused" } else { t.state.clone() }
+            let hash_short = if t.info_hash.len() > 12 { "${t.info_hash[0..12]}…" } else { t.info_hash.clone() }
+
+            out.push(box_row("${C_DIM}pieces${RESET}  ${pmap}  ${C_FG_BOLD}${format_pct_precise(t.progress_ppm)}${RESET}", cw, false))
+            out.push(box_row("${C_DIM}size${RESET}    ${C_FG}${done_s}${RESET} ${C_FAINT}/${RESET} ${C_DIM}${want_s}${RESET}   ${C_DIM}state${RESET} ${st_col}${st_lbl}${RESET}   ${C_DIM}swarm${RESET} ${C_FG}${t.peers}p${RESET} ${C_FAINT}(${t.seeds} seeds)${RESET}", cw, false))
+            out.push(box_row("${C_DIM}speed${RESET}   ${C_CYAN}↓ ${core.format_rate(t.download_rate)}${RESET}  ${C_GREEN}↑ ${core.format_rate(t.upload_rate)}${RESET}   ${C_DIM}eta${RESET} ${C_FG}${format_eta(t.total_done, t.total_wanted, t.download_rate, t.state, t.paused)}${RESET}   ${C_DIM}hash${RESET} ${C_FAINT}${hash_short}${RESET}", cw, false))
+            out.push(box_row("${C_DIM}folder${RESET}  ${C_FG}${truncate_cols(t.save_path, if cw > 18 { cw - 16 } else { 24 })}${RESET}", cw, false))
+            out.push(box_row("${C_FAINT}press ${C_BRAND2}i${C_FAINT} peers/files · ${C_BRAND2}s${C_FAINT} play · ${C_BRAND2}p${C_FAINT} pause · ${C_BRAND2}y${C_FAINT} copy magnet · ${C_BRAND2}x${C_FAINT} remove${RESET}", cw, false))
+        }
+        .Peers => {
+            if t.peers_list.is_empty() {
+                out.push(box_row("${C_DIM}no connected peers yet — discovering via DHT & trackers ${C_CYAN}${braille_spinner(a.tick)}${RESET}", cw, false))
+                for _ in 0..4 { out.push(box_row("", cw, false)) }
+            } else {
+                out.push(box_row("${C_FAINT}${pad_right_vis("ADDRESS", 24)} ${pad_right_vis("CLIENT", 20)} ${pad_left_vis("DOWN", 10)} ${pad_left_vis("UP", 10)} FLAGS${RESET}", cw, false))
+                let shown: u64 = 0
+                for p in t.peers_list {
+                    if shown >= 4 { break }
+                    let addr = pad_right_vis(truncate_cols(p.address, 24), 24)
+                    let cli = pad_right_vis(truncate_cols(if p.client.is_empty() { "unknown" } else { p.client }, 20), 20)
+                    let dr = pad_left_vis(core.format_rate(p.download_rate), 10)
+                    let ur = pad_left_vis(core.format_rate(p.upload_rate), 10)
+                    let fl = "${if p.seed { "${C_GREEN}seed " } else { "" }}${if p.encrypted { "${C_CYAN}enc " } else { "" }}${if p.choked { "${C_FAINT}choked" } else { "${C_BRAND}open" }}${RESET}"
+                    out.push(box_row("${C_FG}${addr}${RESET} ${C_DIM}${cli}${RESET} ${C_CYAN}${dr}${RESET} ${C_GREEN}${ur}${RESET} ${fl}", cw, false))
+                    shown += 1
+                }
+                while shown < 4 {
+                    out.push(box_row("", cw, false))
+                    shown += 1
+                }
+            }
+        }
+        .Files => {
+            if a.selected_files.is_empty() {
+                out.push(box_row("${C_DIM}no file list available yet (metadata pending or empty)${RESET}", cw, false))
+                for _ in 0..4 { out.push(box_row("", cw, false)) }
+            } else {
+                let fw = if cw > 44 { cw - 42 } else { 20 }
+                out.push(box_row("${C_FAINT}${pad_right_vis("FILE", fw)} ${pad_right_vis("PROGRESS", 12)} ${pad_left_vis("SIZE", 10)} PRIO${RESET}", cw, false))
+                let shown: u64 = 0
+                for f in a.selected_files {
+                    if shown >= 4 { break }
+                    let fppm: u32 = if f.size > 0 { ((f.verified * 1_000_000) / f.size).to_u32() } else { 0u32 }
+                    let fgauge = render_line_gauge(fppm, 12, if fppm >= 1_000_000 { "done" } else { "downloading" }, a.tick, GaugeFlags { paused: f.priority == 0 })
+                    let prio = if f.priority == 0 { "${C_AMBER}skip${RESET}" } else if f.priority >= 6 { "${C_CYAN}high${RESET}" } else { "${C_DIM}norm${RESET}" }
+                    out.push(box_row("${C_FG}${pad_right_vis(truncate_cols(f.path, fw), fw)}${RESET} ${fgauge} ${C_DIM}${pad_left_vis(core.format_bytes(f.size), 10)}${RESET} ${prio}", cw, false))
+                    shown += 1
+                }
+                while shown < 4 {
+                    out.push(box_row("", cw, false))
+                    shown += 1
+                }
+            }
+        }
+    }
+    out.push(box_bot(cw, false))
+    out
+}
+
+priv fn render_sources_body(a: App, cw: u64, _body_h: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("")
+    out.push(box_top("${C_FG_BOLD}search sources${RESET}", "${C_GREEN}● 4 indexers${RESET}", cw, true))
+    out.push(box_row("  ${C_FAINT}${pad_right_vis("INDEXER", 14)}${pad_right_vis("STATUS", 12)} DETAILS${RESET}", cw, true))
+    if a.outcomes.is_empty() {
+        let defaults: [(str, str); 4] = [
+            ("knaben", "general & meta-index (live)"),
+            ("nyaa", "anime & asian media (live)"),
+            ("tpb", "broad public catalog (live)"),
+            ("yts", "hd/4k movies · hedged mirrors (live)"),
+        ]
+        for pair in defaults {
+            let name = pad_right_vis(provider_colored(pair.0), 14)
+            out.push(box_row("${C_GREEN}●${RESET} ${name}${C_GREEN}${pad_right_vis("ready", 12)}${RESET} ${C_DIM}${pair.1}${RESET}", cw, true))
+        }
+    } else {
+        for o in a.outcomes {
+            let name = pad_right_vis(provider_colored(o.provider), 14)
+            if o.error.is_empty() {
+                out.push(box_row("${C_GREEN}●${RESET} ${name}${C_GREEN}${pad_right_vis("ok", 12)}${RESET} ${C_FG}${o.count} hits${RESET}", cw, true))
+            } else {
+                out.push(box_row("${C_ROSE}●${RESET} ${name}${C_ROSE}${pad_right_vis("error", 12)}${RESET} ${C_DIM}${o.error}${RESET}", cw, true))
+            }
+        }
+    }
+    out.push(box_bot(cw, true))
+    out
+}
+
+priv fn transfer_icon(state: str, paused: bool, tick: u64) -> str {
+    if paused {
+        "${C_AMBER}⏸${RESET}"
+    } else if state == "done" || state == "seeding" {
+        "${C_GREEN}✓${RESET}"
+    } else if state == "fetching" || state == "checking" {
+        "${C_BLUE}${braille_spinner(tick)}${RESET}"
+    } else {
+        "${C_CYAN}${braille_spinner(tick)}${RESET}"
+    }
+}
+
+priv fn state_color(state: str, paused: bool) -> str {
+    if paused {
+        C_AMBER
+    } else if state == "seeding" || state == "done" {
+        C_GREEN
+    } else if state == "fetching" || state == "checking" {
+        C_BLUE
+    } else {
+        C_CYAN
+    }
+}
+
+priv fn App.downloads_summary(a: App) -> str {
+    let n = if a.daemon_live { a.live_transfers.len() } else { a.state.entries.len() }
+    if n == 0 {
+        "nothing downloading yet"
+    } else if n == 1 {
+        "1 transfer"
+    } else {
+        "${n} transfers"
+    }
+}
+
+priv fn App.activity_chip(a: App) -> str {
+    if !a.daemon_live || a.live_transfers.is_empty() { return "" }
+    let down: u64 = 0
+    let active: u64 = 0
+    for t in a.live_transfers {
+        down += t.download_rate
+        if !t.paused && t.state != "done" && t.state != "seeding" { active += 1 }
+    }
+    if down > 0 {
+        "${C_CYAN}${braille_spinner(a.tick)} ↓ ${core.format_rate(down)}${RESET} ${C_FAINT}·${RESET} ${C_BRAND}${a.live_transfers.len()} active${RESET}"
+    } else if active > 0 {
+        "${C_BLUE}${braille_spinner(a.tick)}${RESET} ${C_DIM}${a.live_transfers.len()} active${RESET}"
+    } else {
+        "${C_GREEN}●${RESET} ${C_DIM}${a.live_transfers.len()} seeding${RESET}"
+    }
+}
+
+priv fn health_dot(seeders: i64) -> str {
+    if seeders >= 50 {
+        "${C_GREEN}●${RESET}"
+    } else if seeders >= 5 {
+        "${C_AMBER}●${RESET}"
+    } else if seeders >= 1 {
+        "${C_ROSE}●${RESET}"
+    } else {
+        "${C_FAINT}○${RESET}"
+    }
+}
+
+priv fn provider_colored(name: str) -> str {
+    let col = match name {
+        "knaben" | "yts" => C_GREEN,
+        "nyaa" => C_VIOLET,
+        "tpb" => C_BRAND2,
+        "eztv" => C_BLUE,
+        _ => C_DIM,
+    }
+    "${col}${name}${RESET}"
+}
+
+priv fn hint(k: str, label: str) -> str {
+    "${C_BRAND2}${k}${RESET} ${C_DIM}${label}${RESET}"
+}
+
+priv fn footer_hints(s: Screen) -> str {
+    let sep = "${C_FAINT}  ·  ${RESET}"
+    match s {
+        .Home => "${hint("enter", "search")}${sep}${hint("↓/tab", "menu")}${sep}${hint("ctrl+d", "downloads")}${sep}${hint("ctrl+c", "quit")}",
+        .Results => "${hint("↑↓", "move")}${sep}${hint("enter", "download")}${sep}${hint("s", "play")}${sep}${hint("y", "copy")}${sep}${hint("o", "sort")}${sep}${hint("z", "filter")}${sep}${hint("/", "home")}${sep}${hint("q", "quit")}",
+        .Downloads => "${hint("↑↓", "move")}${sep}${hint("i", "inspector")}${sep}${hint("s", "play")}${sep}${hint("p", "pause")}${sep}${hint("y", "copy")}${sep}${hint("x", "remove")}${sep}${hint("/", "home")}${sep}${hint("q", "quit")}",
+        .Sources => "${hint("tab", "switch")}${sep}${hint("/", "home")}${sep}${hint("q", "quit")}",
+    }
+}
+
+priv fn footer_line(left: str, right: str, cw: u64) -> str {
+    if right.is_empty() { return left.clone() }
+    let lw = visible_width(left)
+    let rw = visible_width(right)
+    let gap = if cw > lw + rw + 2 { repeat_str(" ", cw - lw - rw) } else { "   " }
+    "${left}${gap}${right}"
+}
+
+priv fn content_width(tw: u64) -> u64 {
+    let w = if tw < 52 { tw } else { tw - 6 }
+    if w > MAX_CONTENT_WIDTH { MAX_CONTENT_WIDTH } else if w < 1 { 1 } else { w }
+}
+
+/// Polls the running `tork` daemon over IPC for live transfers and appends
+/// aggregate download/upload speeds to the sparkline history.
+/// Uses lightweight `"lite"` status mode unless the Peers inspector tab is open,
+/// avoiding redundant peer-table serialization on every tick (~40x smaller IPC).
+pub fn App.sync_daemon(mut a: App) needs { std.sys.Net, std.sys.Unix } {
+    let sock = daemon.ipc_socket_path(a.config.dir)
+    let want_peers = a.screen == .Downloads && a.inspector_tab == .Peers
+    let target_mode = if want_peers { "peers" } else { "lite" }
+    let peer_hash = if want_peers && !a.live_transfers.is_empty() {
+        let idx = min_u64(a.cursor, a.live_transfers.len() - 1)
+        a.live_transfers[idx].info_hash.clone()
+    } else {
+        ""
+    }
+    match daemon.ipc_call(sock, daemon.IpcRequest { op: "status", target: target_mode, hash: peer_hash }) {
+        .Some(resp) if resp.ok => {
+            let total_down: u64 = 0
+            let total_up: u64 = 0
+            for t in resp.transfers {
+                total_down += t.download_rate
+                total_up += t.upload_rate
+            }
+            a.down_history.push(total_down)
+            if a.down_history.len() > 36 {
+                let trimmed = a.down_history.slice(a.down_history.len() - 36, a.down_history.len())
+                a.down_history = move trimmed
+            }
+            a.up_history.push(total_up)
+            if a.up_history.len() > 36 {
+                let utrimmed = a.up_history.slice(a.up_history.len() - 36, a.up_history.len())
+                a.up_history = move utrimmed
+            }
+            a.live_transfers = move resp.transfers
+            a.daemon_live = true
+            a.daemon_miss_streak = 0
+        }
+        _ => {
+            a.daemon_miss_streak += 1
+            if !a.daemon_live || a.daemon_miss_streak >= 3 {
+                a.daemon_live = false
+            }
+        }
+    }
+}
+
+/// Fetches the per-file list for the currently highlighted download from the daemon.
+pub fn App.sync_selected_files(mut a: App) needs { std.sys.Net, std.sys.Unix } {
+    if !a.daemon_live || a.live_transfers.is_empty() {
+        a.selected_files = []
+        a.selected_files_hash = ""
+        return
+    }
+    let idx = min_u64(a.cursor, a.live_transfers.len() - 1)
+    let h = a.live_transfers[idx].info_hash.clone()
+    let sock = daemon.ipc_socket_path(a.config.dir)
+    match daemon.ipc_call(sock, daemon.IpcRequest { op: "files", hash: h.clone() }) {
+        .Some(resp) if resp.ok => {
+            a.selected_files = move resp.files
+            a.selected_files_hash = move h
+        }
+        _ => {
+            a.selected_files = []
+        }
+    }
+}
+
+/// Decodes raw terminal input bytes into a high-level `Key`.
+pub fn decode_key(raw: [u8]) -> Option<Key> {
+    if raw.is_empty() { return .None }
+    let b0 = raw[0]
+    if b0 == 3 { return .Some(.CtrlC) }
+    if b0 == 4 { return .Some(.CtrlD) }
+    if b0 == 21 { return .Some(.CtrlU) }
+    if b0 == 9 { return .Some(.Tab) }
+    if b0 == 13 || b0 == 10 { return .Some(.Enter) }
+    if b0 == 127 || b0 == 8 { return .Some(.Backspace) }
+    if b0 == 27 {
+        if raw.len() >= 3 && raw[1] == '[' {
+            if raw[2] == 'A' { return .Some(.Up) }
+            if raw[2] == 'B' { return .Some(.Down) }
+            if raw[2] == 'C' { return .Some(.Right) }
+            if raw[2] == 'D' { return .Some(.Left) }
+            if raw.len() >= 4 && raw[2] == '5' && raw[3] == '~' { return .Some(.PageUp) }
+            if raw.len() >= 4 && raw[2] == '6' && raw[3] == '~' { return .Some(.PageDown) }
+        }
+        return .Some(.Esc)
+    }
+    .Some(.Char(b0))
+}
+
+/// Runs the interactive raw-mode terminal UI loop at ~12.5 FPS (80ms Poll ticks)
+/// with synchronized output framing and clean terminal restoration on exit.
+pub fn App.run(mut a: App) needs { std.sys.Host, http.Client } {
+    let stdin_fd = std.os.from_raw(0)
+    let orig_mode = (try std.sys.Tty.raw_mode(stdin_fd)).ok()
+    defer {
+        let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(ALT_OFF))).ok()
+        if orig_mode is .Some(m) {
+            let _ = (try std.sys.Tty.restore(stdin_fd, m)).ok()
+        }
+        let _ = std.os.into_raw(move stdin_fd)
+    }
+    let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(ALT_ON))).ok()
+
+    let sock = daemon.ipc_socket_path(a.config.dir)
+    a.sync_daemon()
+
+    // 80ms Poll tick gives silky-smooth ~12 FPS animations (spinners, shimmer
+    // LineGauge, cat blink, sleep bubbles) while syncing daemon every ~480ms.
+    let pollers: Vec<std.sys.Poller> = []
+    if (try std.sys.Poll.open()).ok() is .Some(p) {
+        let _ = (try std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).ok()
+        pollers.push(move p)
+    }
+    defer {
+        if !pollers.is_empty() {
+            let _ = (try std.sys.Poll.close(mut pollers[0])).ok()
+        }
+    }
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let in_buf = std.bytes.Bytes.with_capacity(64)
+    let last_frame = ""
+
+    loop {
+        let ws = (try std.sys.Tty.winsize(stdin_fd)).ok()
+        let cols: u64 = match ws { .Some(w) => w.cols.to_u64(), .None => 100 }
+        let rows: u64 = match ws { .Some(w) => w.rows.to_u64(), .None => 30 }
+        let frame = a.render(cols, rows)
+        if frame != last_frame {
+            let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(frame))).ok()
+            last_frame = move frame
+        }
+
+        if !pollers.is_empty() {
+            let wait_ns = a.poll_interval_ns()
+            let ready = (try std.sys.Poll.wait(mut pollers[0], mut poll_events, .Some(wait_ns))).ok() ?? 1
+            if ready == 0 {
+                a.advance_tick()
+                let sync_every: u64 = if wait_ns <= 100_000_000 { 6 } else { 2 }
+                if a.tick % sync_every == 0 {
+                    a.sync_daemon()
+                    if a.screen == .Downloads && a.inspector_tab == .Files {
+                        a.sync_selected_files()
+                    }
+                }
+                continue
+            }
+        }
+
+        in_buf.clear()
+        let n = (try std.sys.Stdio.read_in(mut in_buf)).ok() ?? 0
+        if n == 0 { break }
+        let .Some(key) = decode_key(in_buf.view_of()) else { continue }
+        match a.handle_key(key) {
+            .Quit => break,
+            .RefreshDaemon => {
+                a.sync_daemon()
+                if a.inspector_tab == .Files { a.sync_selected_files() }
+                if key == .Char('r') { a.set_toast("refreshed") }
+            }
+            .LoadSelectedFiles => {
+                a.sync_selected_files()
+            }
+            .SubmitSearch => {
+                let classified = core.classify_input(a.query.trim())
+                if classified.kind is .Magnet | .InfoHashV1 | .InfoHashV2 {
+                    let name = if !classified.name.is_empty() { classified.name.clone() } else { a.query.trim() }
+                    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+                    let _ = daemon.ensure_daemon_running(exe, sock)
+                    let _ = daemon.ipc_call(sock, daemon.IpcRequest {
+                        op: "add",
+                        target: classified.value.clone(),
+                        title: name.clone(),
+                    })
+                    a.state.upsert(config.StateEntry {
+                        magnet: classified.value,
+                        name: name.clone(),
+                        download_dir: a.config.download_dir.clone(),
+                    })
+                    let _ = (try a.state.save(a.config.state_path())).ok()
+                    a.query = ""
+                    a.screen = .Downloads
+                    a.typing = false
+                    a.menu_focused = false
+                    a.cursor = 0
+                    a.sync_daemon()
+                    a.set_toast("added: ${name}")
+                } else {
+                    a.searching = true
+                    a.status_msg = "fetching \"${a.query}\"…"
+                    let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(a.render(cols, rows)))).ok()
+                    let summary = fetch.search_cached(a.config.dir, a.query, a.config.ranking, false)
+                    a.searching = false
+                    a.status_msg = ""
+                    a.set_results(move summary.results, move summary.outcomes)
+                }
+            }
+            .CopyMagnetSelected => {
+                let mag_to_copy = if a.screen == .Results && a.cursor < a.visible.len() {
+                    a.results[a.visible[a.cursor]].result.magnet.clone()
+                } else if a.screen == .Downloads && a.daemon_live && a.cursor < a.live_transfers.len() {
+                    a.live_transfers[a.cursor].magnet.clone()
+                } else if a.screen == .Downloads && a.cursor < a.state.entries.len() {
+                    a.state.entries[a.cursor].magnet.clone()
+                } else {
+                    ""
+                }
+                if !mag_to_copy.is_empty() {
+                    if copy_to_clipboard(mag_to_copy) {
+                        a.set_toast("copied magnet to clipboard")
+                    } else {
+                        a.set_toast("clipboard unavailable")
+                    }
+                }
+            }
+            .QueueSelected | .StreamSelected => {
+                if a.screen == .Results && a.cursor < a.visible.len() {
+                    let chosen = a.results[a.visible[a.cursor]]
+                    let is_stream = key == .Char('s')
+                    let op = if is_stream { "play" } else { "add" }
+                    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+                    let _ = daemon.ensure_daemon_running(exe, sock)
+                    let _ = daemon.ipc_call(sock, daemon.IpcRequest {
+                        op,
+                        target: chosen.result.magnet.clone(),
+                        title: chosen.result.title.clone(),
+                        category: chosen.result.category.clone(),
+                    })
+                    a.state.upsert(config.StateEntry {
+                        magnet: chosen.result.magnet.clone(),
+                        name: chosen.result.title.clone(),
+                        category: chosen.result.category.clone(),
+                        download_dir: a.config.download_dir.clone(),
+                        length: chosen.result.size.to_i64(),
+                    })
+                    let _ = (try a.state.save(a.config.state_path())).ok()
+                    a.sync_daemon()
+                    a.set_toast(if is_stream { "streaming: ${chosen.result.title}" } else { "added: ${chosen.result.title}" })
+                } else if a.screen == .Downloads && a.daemon_live && a.cursor < a.live_transfers.len() {
+                    let t = a.live_transfers[a.cursor]
+                    let _ = daemon.ipc_call(sock, daemon.IpcRequest {
+                        op: "play",
+                        target: t.magnet.clone(),
+                        title: t.name.clone(),
+                    })
+                    a.set_toast("prioritized for streaming: ${t.name}")
+                }
+            }
+            .TogglePauseSelected => {
+                if a.daemon_live && a.cursor < a.live_transfers.len() {
+                    let t_hash = a.live_transfers[a.cursor].info_hash.clone()
+                    let t_mag = a.live_transfers[a.cursor].magnet.clone()
+                    let t_name = a.live_transfers[a.cursor].name.clone()
+                    let was_paused = a.live_transfers[a.cursor].paused
+                    let op = if was_paused { "resume" } else { "pause" }
+                    let _ = daemon.ipc_call(sock, daemon.IpcRequest { op, hash: t_hash, target: t_mag })
+                    a.sync_daemon()
+                    a.set_toast(if was_paused { "resumed: ${t_name}" } else { "paused: ${t_name}" })
+                } else if a.cursor < a.state.entries.len() {
+                    a.state.entries[a.cursor].paused = !a.state.entries[a.cursor].paused
+                    let _ = (try a.state.save(a.config.state_path())).ok()
+                }
+            }
+            .RemoveSelected => {
+                if a.daemon_live && a.cursor < a.live_transfers.len() {
+                    let t = a.live_transfers[a.cursor]
+                    let tname = t.name.clone()
+                    let _ = daemon.ipc_call(sock, daemon.IpcRequest { op: "remove", hash: t.info_hash.clone(), target: t.magnet.clone() })
+                    let _ = a.state.remove(t.magnet)
+                    let _ = (try a.state.save(a.config.state_path())).ok()
+                    a.sync_daemon()
+                    if a.cursor > 0 && a.cursor >= a.live_transfers.len() { a.cursor -= 1 }
+                    a.set_toast("removed: ${tname}")
+                } else if a.cursor < a.state.entries.len() {
+                    let mag = a.state.entries[a.cursor].magnet.clone()
+                    let _ = a.state.remove(mag)
+                    if a.cursor > 0 && a.cursor >= a.state.entries.len() { a.cursor -= 1 }
+                    let _ = (try a.state.save(a.config.state_path())).ok()
+                }
+            }
+            .None => (),
+        }
+    }
+}
+
+priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let quoted = text.replace("'", "'\\''")
+    let script = match std.os.target() {
+        .MacOs => "printf '%s' '${quoted}' | pbcopy",
+        .Linux => "printf '%s' '${quoted}' | (wl-copy 2>/dev/null || xclip -selection clipboard 2>/dev/null || xsel --clipboard 2>/dev/null)",
+        _ => return false,
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    match (try std.sys.Process.run_status(cmd)).ok() {
+        .Some(out) => out.status is .Code { code: 0 },
+        .None => false,
+    }
+}

@@ -1,0 +1,99 @@
+/// Autopilot intent extraction and automated torrent selection.
+/// Mirrors internal/autopilot/{intent,select}.go with zero IO dependencies.
+namespace search
+
+@derive(Eq, Show)
+pub struct Intent {
+    pub query: str
+    pub max_downloads: u64 = 1
+    pub min_seeders: i64 = 5
+    pub max_size_bytes: u64 = 0
+    pub min_resolution: Resolution = .Unknown
+    pub prefer_codec: str = ""
+    pub require_pack: bool = false
+    pub allow_cam: bool = false
+}
+
+@derive(Show)
+pub struct Pick {
+    pub item: ScoredResult
+    pub reason: str
+}
+
+/// Extracts structured autopilot constraints from a natural query such as
+/// "dune part two 2160p x265 <25gb" while leaving the cleaned search text.
+pub fn parse_intent(raw: str) -> Intent {
+    let intent = Intent { query: "" }
+    let kept: Vec<str> = []
+    for part in raw.trim().split(" ") {
+        let tok = part.trim()
+        if tok.is_empty() { continue }
+        let low = core.to_ascii_lower(tok)
+        if low.starts_with("<") && low.len() > 1 {
+            if core.parse_byte_size(low[1..low.len()].clone()) is .Some(sz) {
+                if sz > 0 {
+                    intent.max_size_bytes = sz
+                    continue
+                }
+            }
+        }
+        match low {
+            "2160p" | "4k" | "uhd" => intent.min_resolution = .R2160,
+            "1080p" => if intent.min_resolution == .Unknown { intent.min_resolution = .R1080 },
+            "720p" => if intent.min_resolution == .Unknown { intent.min_resolution = .R720 },
+            "x265" | "hevc" => intent.prefer_codec = "x265",
+            "x264" => intent.prefer_codec = "x264",
+            "av1" => intent.prefer_codec = "av1",
+            "pack" | "complete" | "season" => intent.require_pack = true,
+            _ => (),
+        }
+        kept.push(tok.clone())
+    }
+    intent.query = std.text.join(kept, " ")
+    intent
+}
+
+/// Selects up to `intent.max_downloads` best candidates from ranked results,
+/// enforcing seeder floor, max size, resolution floor, pack requirement, and
+/// CAM exclusion.
+pub fn select_picks(intent: Intent, move ranked: Vec<ScoredResult>) -> Vec<Pick> {
+    let picks: Vec<Pick> = []
+    let cap = if intent.max_downloads == 0 { 1 } else { intent.max_downloads }
+    for item in move ranked {
+        if picks.len() >= cap { break }
+        if !intent.allow_cam && item.tags.source == .Cam { continue }
+        if item.result.known_seeders && item.result.seeders < intent.min_seeders { continue }
+        if intent.max_size_bytes > 0 && (item.result.size == 0 || item.result.size > intent.max_size_bytes) { continue }
+        if !meets_resolution(item.tags.resolution, intent.min_resolution) { continue }
+        if intent.require_pack && !item.tags.is_pack() { continue }
+
+        let parts: Vec<str> = ["${item.result.seeders} seeds"]
+        if item.result.size > 0 { parts.push(core.format_bytes(item.result.size)) }
+        let res_s = item.tags.resolution.label()
+        if !res_s.is_empty() { parts.push(res_s) }
+        let src_s = item.tags.source.label()
+        if !src_s.is_empty() { parts.push(src_s) }
+        if !item.tags.codec.is_empty() { parts.push(item.tags.codec.clone()) }
+        if item.result.trusted { parts.push("trusted") }
+
+        let reason = std.text.join(parts, " · ")
+        picks.push(Pick { item: move item, reason })
+    }
+    picks
+}
+
+priv fn resolution_rank(r: Resolution) -> u8 {
+    match r {
+        .Unknown => 0,
+        .R480 => 1,
+        .R576 => 2,
+        .R720 => 3,
+        .R1080 => 4,
+        .R2160 => 5,
+    }
+}
+
+priv fn meets_resolution(actual: Resolution, min_req: Resolution) -> bool {
+    if min_req == .Unknown { return true }
+    resolution_rank(actual) >= resolution_rank(min_req)
+}

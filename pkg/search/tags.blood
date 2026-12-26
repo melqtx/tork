@@ -1,0 +1,263 @@
+/// Single-pass release name parser turning raw torrent titles into structured
+/// quality, codec, HDR/DV, audio, season/episode, and release group tags.
+/// Mirrors internal/rank/tags.go.
+namespace search
+
+@derive(Copy, Eq, Show)
+pub enum Resolution {
+    Unknown,
+    R480,
+    R576,
+    R720,
+    R1080,
+    R2160,
+}
+
+pub fn Resolution.label(r: Resolution) -> str {
+    match r {
+        .Unknown => "",
+        .R480 => "480p",
+        .R576 => "576p",
+        .R720 => "720p",
+        .R1080 => "1080p",
+        .R2160 => "2160p",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Unknown,
+    Cam,
+    Dvd,
+    Hdtv,
+    WebRip,
+    WebDl,
+    BluRay,
+    Remux,
+}
+
+pub fn Source.label(s: Source) -> str {
+    match s {
+        .Unknown => "",
+        .Cam => "CAM",
+        .Dvd => "DVD",
+        .Hdtv => "HDTV",
+        .WebRip => "WEBRip",
+        .WebDl => "WEB-DL",
+        .BluRay => "BluRay",
+        .Remux => "REMUX",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Tags {
+    pub resolution: Resolution = .Unknown
+    pub source: Source = .Unknown
+    pub codec: str = ""
+    pub hdr: bool = false
+    pub dv: bool = false
+    pub season: u32 = 0
+    pub episode: u32 = 0
+    pub season_end: u32 = 0
+    pub complete: bool = false
+    pub audio: str = ""
+    pub proper: bool = false
+    pub edition: str = ""
+    pub bit_depth: u32 = 0
+    pub group: str = ""
+}
+
+pub fn Tags.is_pack(t: Tags) -> bool {
+    t.complete || t.season_end > 0 || (t.season > 0 && t.episode == 0)
+}
+
+pub struct Token {
+    pub text: str
+    pub sep: u8
+}
+
+/// Tokenizes `title` into ASCII alphanumeric words, recording the delimiter
+/// byte immediately before each word.
+pub fn scan_tokens(title: str) -> Vec<Token> {
+    let toks: Vec<Token> = []
+    let n = title.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_ascii_alnum(title.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        let sep: u8 = if start > 0 { title.byte(start - 1) } else { 0 }
+        while i < n && is_ascii_alnum(title.byte(i)) { i += 1 }
+        toks.push(Token { text: title[start..i].clone(), sep })
+    }
+    toks
+}
+
+/// Parses structured release tags from a raw torrent title.
+pub fn parse_tags(title: str) -> Tags {
+    let t = Tags {}
+    let trimmed = title.trim()
+    if trimmed.is_empty() { return t }
+
+    // Leading anime fansub group: `[SubsPlease] ...`
+    if trimmed.starts_with("[") {
+        if core.split_once(trimmed[1..trimmed.len()].clone(), "]") is .Some(pair) {
+            let g = pair.0.trim()
+            if !g.is_empty() && g.len() <= 32 {
+                t.group = g
+            }
+        }
+    }
+
+    let toks = scan_tokens(trimmed)
+    let count = toks.len()
+    for i in 0..count {
+        let raw = toks[i].text.clone()
+        let low = core.to_ascii_lower(raw)
+        let next = if i + 1 < count { core.to_ascii_lower(toks[i + 1].text) } else { "" }
+
+        // Resolution
+        match low {
+            "2160p" | "4k" | "uhd" => if t.resolution == .Unknown { t.resolution = .R2160 },
+            "1080p" | "1080i" => if t.resolution == .Unknown { t.resolution = .R1080 },
+            "720p" => if t.resolution == .Unknown { t.resolution = .R720 },
+            "576p" => if t.resolution == .Unknown { t.resolution = .R576 },
+            "480p" => if t.resolution == .Unknown { t.resolution = .R480 },
+            _ => (),
+        }
+
+        // Source (prefer higher-specificity tags like REMUX over BluRay)
+        match low {
+            "remux" => t.source = .Remux,
+            "bluray" | "bdrip" | "brrip" | "bdremux" => {
+                if low == "bdremux" {
+                    t.source = .Remux
+                } else if t.source == .Unknown {
+                    t.source = .BluRay
+                }
+            }
+            "webdl" => if t.source == .Unknown { t.source = .WebDl },
+            "web" => {
+                if next == "dl" && t.source == .Unknown { t.source = .WebDl }
+                else if next == "rip" && t.source == .Unknown { t.source = .WebRip }
+            }
+            "webrip" => if t.source == .Unknown { t.source = .WebRip },
+            "hdtv" => if t.source == .Unknown { t.source = .Hdtv },
+            "dvd" | "dvdrip" => if t.source == .Unknown { t.source = .Dvd },
+            "cam" | "hdcam" | "camrip" | "ts" | "hdts" | "telesync" | "telecine" | "tc" | "scr" | "dvdscr" | "r5" => {
+                if t.source == .Unknown { t.source = .Cam }
+            }
+            _ => (),
+        }
+
+        // Video codec
+        match low {
+            "x265" | "h265" | "hevc" => t.codec = "x265",
+            "x264" | "h264" | "avc" => if t.codec.is_empty() { t.codec = "x264" },
+            "av1" => t.codec = "av1",
+            "h" => {
+                if next == "265" { t.codec = "x265" }
+                else if next == "264" && t.codec.is_empty() { t.codec = "x264" }
+            }
+            _ => (),
+        }
+
+        // HDR / Dolby Vision / Bit depth
+        match low {
+            "hdr" | "hdr10" | "hdr10plus" => t.hdr = true,
+            "dv" | "dovi" => t.dv = true,
+            "dolby" => if next == "vision" { t.dv = true },
+            "10bit" => t.bit_depth = 10,
+            "12bit" => t.bit_depth = 12,
+            "8bit" => t.bit_depth = 8,
+            _ => (),
+        }
+
+        // Audio
+        match low {
+            "atmos" => t.audio = "Atmos",
+            "truehd" => if t.audio.is_empty() { t.audio = "TrueHD" },
+            "dts" => {
+                if next == "hd" { t.audio = "DTS-HD" }
+                else if next == "x" { t.audio = "DTS-X" }
+                else if t.audio.is_empty() { t.audio = "DTS" }
+            }
+            "flac" => if t.audio.is_empty() { t.audio = "FLAC" },
+            "ddp5" | "ddp" | "eac3" => if t.audio.is_empty() { t.audio = "DDP" },
+            "ac3" | "dd5" => if t.audio.is_empty() { t.audio = "AC3" },
+            "opus" => if t.audio.is_empty() { t.audio = "Opus" },
+            "aac" => if t.audio.is_empty() { t.audio = "AAC" },
+            _ => (),
+        }
+
+        // Proper / Edition / Pack markers
+        match low {
+            "proper" | "repack" | "rerip" => t.proper = true,
+            "complete" | "batch" | "collection" => t.complete = true,
+            "extended" => t.edition = "Extended",
+            "imax" => t.edition = "IMAX",
+            "remastered" => t.edition = "Remastered",
+            "unrated" => t.edition = "Unrated",
+            "uncut" => t.edition = "Uncut",
+            "criterion" => t.edition = "Criterion",
+            _ => (),
+        }
+
+        // Season / Episode patterns: S01E02, S01, and S01-S05
+        if low.starts_with("s") && low.len() >= 2 {
+            parse_season_episode(low, next, mut t)
+        }
+    }
+
+    // Scene trailing `-GROUP` if no leading anime group was captured.
+    if t.group.is_empty() && count >= 2 {
+        let last = toks[count - 1].text.clone()
+        let last_sep = toks[count - 1].sep
+        if last_sep == '-' && last.len() >= 2 && last.len() <= 24 {
+            let low = core.to_ascii_lower(last)
+            if low != "dl" && low != "rip" && low != "hd" && low != "x264" && low != "x265" && low != "mkv" && low != "mp4" {
+                t.group = last
+            }
+        }
+    }
+
+    t
+}
+
+priv fn parse_season_episode(low: str, next: str, mut t: Tags) {
+    let rest = low[1..low.len()].clone()
+    match core.split_once(rest, "e") {
+        .Some((s_part, e_part)) => {
+            if parse_small_u32(s_part) is .Some(sn) {
+                if parse_small_u32(e_part) is .Some(ep) {
+                    t.season = sn
+                    t.episode = ep
+                }
+            }
+        }
+        .None => {
+            if parse_small_u32(rest) is .Some(sn) {
+                if t.season == 0 { t.season = sn }
+                if next.starts_with("s") && next.len() >= 2 {
+                    if parse_small_u32(next[1..next.len()].clone()) is .Some(end_sn) {
+                        if end_sn > sn {
+                            t.season_end = end_sn
+                            t.complete = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_small_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let n = (try std.num.parse_u64(s)).ok()?
+    if n == 0 || n > 9999 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}

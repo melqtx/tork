@@ -1,0 +1,301 @@
+/// Media file classification, subtitle conversion, HTTP Range parsing, and
+/// local video player launcher (IINA, mpv, VLC, ffmpeg discovery).
+/// Mirrors internal/stream/stream.go.
+namespace stream
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub path: str
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn ByteRange.len(r: ByteRange) -> u64 { r.end - r.start + 1 }
+
+/// Reports whether `path` has a playable video extension.
+pub fn is_video_path(path: str) -> bool {
+    match file_ext_lower(path) {
+        ".mkv" | ".mp4" | ".m4v" | ".avi" | ".mov" | ".webm"
+        | ".ts" | ".m2ts" | ".flv" | ".wmv" | ".mpg" | ".mpeg" | ".ogv" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether browsers typically need live ffmpeg fMP4 remuxing to play `path`.
+pub fn needs_remux(path: str) -> bool {
+    match file_ext_lower(path) {
+        ".mp4" | ".m4v" | ".webm" | ".mov" => false,
+        _ => true,
+    }
+}
+
+pub fn is_subtitle_path(path: str) -> bool {
+    match file_ext_lower(path) {
+        ".srt" | ".ass" | ".ssa" | ".vtt" => true,
+        _ => false,
+    }
+}
+
+pub fn mime_type_for_path(path: str) -> str {
+    match file_ext_lower(path) {
+        ".mp4" | ".m4v" => "video/mp4",
+        ".mkv" => "video/x-matroska",
+        ".webm" => "video/webm",
+        ".mov" => "video/quicktime",
+        ".avi" => "video/x-msvideo",
+        ".ts" | ".m2ts" => "video/mp2t",
+        ".vtt" => "text/vtt; charset=utf-8",
+        ".srt" => "application/x-subrip; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn is_sample_name(path: str) -> bool {
+    let low = core.to_ascii_lower(basename(path))
+    low.contains("sample") || low.contains("trailer") || low.contains("featurette")
+        || low.contains("bonus") || low.contains("extra")
+}
+
+/// Selects the primary video file index: largest non-sample video file,
+/// falling back to the largest sample clip if no main video exists.
+pub fn pick_video_file(files: [FileEntry]) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0
+    let sample_idx: Option<u64> = .None
+    let sample_len: u64 = 0
+
+    for i in 0..files.len() {
+        if !is_video_path(files[i].path) { continue }
+        let sz = files[i].size
+        if is_sample_name(files[i].path) {
+            if sample_idx is .None || sz > sample_len {
+                sample_idx = .Some(i)
+                sample_len = sz
+            }
+            continue
+        }
+        if best_idx is .None || sz > best_len {
+            best_idx = .Some(i)
+            best_len = sz
+        }
+    }
+    if best_idx is .Some(_) { best_idx } else { sample_idx }
+}
+
+/// Selects the best matching subtitle file for `video_path`, preferring stem
+/// matches, English tracks, and SRT/VTT formats.
+pub fn pick_subtitle_file(files: [FileEntry], video_path: str) -> Option<u64> {
+    let v_stem = core.to_ascii_lower(file_stem(basename(video_path)))
+    let best_idx: Option<u64> = .None
+    let best_score: i64 = -1
+
+    for i in 0..files.len() {
+        let p = files[i].path
+        if !is_subtitle_path(p) { continue }
+        let low = core.to_ascii_lower(p)
+        let ext = file_ext_lower(p)
+        let score: i64 = 1
+        if !v_stem.is_empty() && low.contains(v_stem) { score += 10 }
+        if low.contains("eng") || low.contains(".en.") || low.ends_with(".en${ext}") { score += 5 }
+        if ext == ".srt" || ext == ".vtt" { score += 2 }
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(i)
+        }
+    }
+    best_idx
+}
+
+/// Converts a SubRip (.srt) subtitle file into browser-ready WebVTT.
+pub fn srt_to_vtt(srt: str) -> str {
+    let cleaned = srt.replace("\r\n", "\n").replace("\r", "\n")
+    if cleaned.trim().starts_with("WEBVTT") {
+        return cleaned
+    }
+    let out = std.bytes.Bytes.with_capacity(cleaned.len() + 16)
+    out.push_str("WEBVTT\n\n")
+    for line in cleaned.split("\n") {
+        let trimmed = line.trim()
+        // Convert SRT timestamp lines (`00:01:02,500 --> 00:01:04,000`) to `.` decimals.
+        if trimmed.contains("-->") {
+            out.push_str(trimmed.replace(",", "."))
+            out.push_byte('\n')
+        } else if is_all_digits(trimmed) && !trimmed.is_empty() {
+            // Skip numeric SRT cue indices.
+            continue
+        } else {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    (try out.to_str()).ok() ?? "WEBVTT\n\n"
+}
+
+/// Parses a single HTTP `Range: bytes=...` header against a file of `total` bytes.
+pub fn parse_byte_range(header: str, total: u64) -> Option<ByteRange> {
+    if total == 0 { return .None }
+    let s = core.to_ascii_lower(header.trim())
+    if !s.starts_with("bytes=") { return .None }
+    let spec = s[6..s.len()].trim()
+    // Reject multi-range specs for simplicity (callers fall back to 200 OK).
+    if spec.contains(",") { return .None }
+    let (start_s, end_s) = core.split_once(spec, "-")?
+
+    if start_s.is_empty() {
+        // Suffix range: `bytes=-500` -> last 500 bytes.
+        let suffix = (try std.num.parse_u64(end_s)).ok()?
+        if suffix == 0 { return .None }
+        let start = if suffix >= total { 0 } else { total - suffix }
+        return .Some(ByteRange { start, end: total - 1 })
+    }
+
+    let start = (try std.num.parse_u64(start_s)).ok()?
+    if start >= total { return .None }
+    let end: u64 = if end_s.is_empty() {
+        total - 1
+    } else {
+        let parsed_end = (try std.num.parse_u64(end_s)).ok()?
+        if parsed_end < start { return .None }
+        if parsed_end >= total { total - 1 } else { parsed_end }
+    }
+    .Some(ByteRange { start, end })
+}
+
+/// Locates `ffmpeg` in standard macOS, Linux, and Nix paths.
+pub fn find_ffmpeg() -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str; 6] = [
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+        "/snap/bin/ffmpeg",
+        "/nix/var/nix/profiles/default/bin/ffmpeg",
+        "/run/current-system/sw/bin/ffmpeg",
+    ]
+    for p in candidates {
+        if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Detects an installed local video player (respecting optional user preference
+/// like `"iina"`, `"mpv"`, or `"vlc"`).
+pub fn detect_player(pref: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let wanted = core.to_ascii_lower(pref.trim())
+    let order: [str; 3] = match wanted {
+        "mpv" => ["mpv", "iina", "vlc"],
+        "vlc" => ["vlc", "iina", "mpv"],
+        _ => ["iina", "mpv", "vlc"],
+    }
+    for name in order {
+        if find_player_bin(name) is .Some(bin) {
+            return .Some((name.clone(), bin))
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct PlayTarget {
+    pub stream_url: str
+    pub title: str = ""
+    pub subtitle_url: str = ""
+}
+
+/// Launches the detected player targeting `target.stream_url` with optional subtitle URL.
+pub fn launch_player(pref: str, target: PlayTarget) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let (name, bin) = detect_player(pref)?
+    let cmd = std.sys.command(bin)
+    match name {
+        "iina" => {
+            std.sys.arg(mut cmd, "--no-stdin")
+            if !target.subtitle_url.is_empty() {
+                std.sys.arg(mut cmd, "--mpv-sub-file=${target.subtitle_url}")
+            }
+            std.sys.arg(mut cmd, target.stream_url)
+        }
+        "mpv" => {
+            if !target.title.is_empty() {
+                std.sys.arg(mut cmd, "--force-media-title=${target.title}")
+            }
+            if !target.subtitle_url.is_empty() {
+                std.sys.arg(mut cmd, "--sub-file=${target.subtitle_url}")
+            }
+            std.sys.arg(mut cmd, target.stream_url)
+        }
+        _ => {
+            std.sys.arg(mut cmd, target.stream_url)
+        }
+    }
+    let _ = (try std.sys.Process.run_status(cmd)).ok()
+    .Some(name)
+}
+
+priv fn find_player_bin(name: str) -> Option<str> needs { std.sys.Fs } {
+    match name {
+        "iina" => {
+            let paths: [str; 3] = [
+                "/Applications/IINA.app/Contents/MacOS/iina-cli",
+                "/opt/homebrew/bin/iina",
+                "/usr/local/bin/iina",
+            ]
+            for p in paths { if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) } }
+            .None
+        }
+        "mpv" => {
+            let paths: [str; 4] = [
+                "/opt/homebrew/bin/mpv",
+                "/usr/local/bin/mpv",
+                "/usr/bin/mpv",
+                "/Applications/mpv.app/Contents/MacOS/mpv",
+            ]
+            for p in paths { if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) } }
+            .None
+        }
+        "vlc" => {
+            let paths: [str; 4] = [
+                "/Applications/VLC.app/Contents/MacOS/VLC",
+                "/opt/homebrew/bin/vlc",
+                "/usr/local/bin/vlc",
+                "/usr/bin/vlc",
+            ]
+            for p in paths { if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn basename(p: str) -> str {
+    match core.rsplit_once(p, "/") {
+        .Some((_, tail)) => tail,
+        .None => p.clone(),
+    }
+}
+
+priv fn file_ext_lower(p: str) -> str {
+    let base = basename(p)
+    match core.rsplit_once(base, ".") {
+        .Some((_, ext)) => ".${core.to_ascii_lower(ext)}",
+        .None => "",
+    }
+}
+
+priv fn file_stem(base: str) -> str {
+    match core.rsplit_once(base, ".") {
+        .Some((stem, _)) => stem,
+        .None => base.clone(),
+    }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}

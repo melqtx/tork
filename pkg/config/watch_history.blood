@@ -1,0 +1,54 @@
+/// Continue Watching playback progress persistence (`~/.tork/watch_history.json`).
+namespace config
+
+pub const WATCH_HISTORY_FILE: str = "watch_history.json"
+const MAX_WATCH_ENTRIES: u64 = 32
+
+@derive(Eq, Show, std.Json)
+pub struct WatchEntry {
+    pub key: str
+    pub title: str
+    pub path: str
+    pub position_secs: u64 = 0
+    pub duration_secs: u64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchHistory {
+    pub items: Vec<WatchEntry> = []
+}
+
+/// Loads saved watch progress entries from `<config_dir>/watch_history.json`.
+pub fn load_watch_history(config_dir: str) -> WatchHistory needs { std.sys.Fs } {
+    let path = std.path.join(config_dir, WATCH_HISTORY_FILE)
+    let .Some(raw) = (try std.sys.Fs.read_text(path)).ok() else { return WatchHistory {} }
+    (try std.json.decode<WatchHistory>(raw)).ok() ?? WatchHistory {}
+}
+
+/// Saves or updates one playback progress entry, keeping most-recent first and
+/// automatically marking entries >=95% watched as finished (removed from active resume).
+pub fn record_watch_progress(
+    config_dir: str,
+    move entry: WatchEntry,
+) -> WatchHistory needs { std.sys.Fs } {
+    let cur = load_watch_history(config_dir)
+    let finished = entry.duration_secs > 60 && (entry.position_secs * 100) / entry.duration_secs >= 95
+    let key = entry.key.clone()
+
+    let next: Vec<WatchEntry> = []
+    if !finished && entry.position_secs > 5 {
+        next.push(move entry)
+    }
+    for it in move cur.items {
+        if it.key == key { continue }
+        if next.len() >= MAX_WATCH_ENTRIES { break }
+        next.push(move it)
+    }
+    let out = WatchHistory { items: move next }
+    let _ = (try std.sys.Fs.make_dir_all(config_dir)).ok()
+    let encoded = std.json.encode(out)
+    let pretty = (try std.json.format_pretty(encoded)).ok() ?? encoded
+    let _ = (try std.sys.write_text(std.path.join(config_dir, WATCH_HISTORY_FILE), "${pretty}\n")).ok()
+    out
+}

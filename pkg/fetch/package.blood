@@ -1,0 +1,12 @@
+/// Live HTTPS torrent indexers (Knaben, YTS, TPB/APIBay) and concurrent
+/// multi-source fan-out aggregator powered by Blood's native http + tls.
+Package {
+    name: "fetch"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "search" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,63 @@
+/// Native `btorrent` fast-resume persistence (`~/.tork/resume/<hash>.fastresume`)
+/// so daemon restarts skip re-hashing and preserve verified pieces, file
+/// priorities, and ratio counters instantaneously.
+namespace engine
+
+/// Returns `<config_dir>/resume`.
+pub fn resume_dir(config_dir: str) -> str {
+    std.path.join(config_dir, "resume")
+}
+
+/// Returns `<config_dir>/resume/<info_hash>.fastresume`.
+pub fn resume_file_path(config_dir: str, info_hash: str) -> str {
+    std.path.join(resume_dir(config_dir), "${core.to_ascii_lower(info_hash)}.fastresume")
+}
+
+/// Atomically writes fast-resume bytes for `info_hash` into `<config_dir>/resume/`.
+pub fn save_resume_bytes(config_dir: str, info_hash: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let hash = core.to_ascii_lower(info_hash.trim())
+    if hash.is_empty() || data.is_empty() { return false }
+    let dir = resume_dir(config_dir)
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    let path = resume_file_path(config_dir, hash)
+    let tmp = "${path}.tmp"
+    let owned: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { owned.push(b) }
+    if (try std.sys.Fs.write(tmp, owned)).is_err() { return false }
+    (try std.sys.Fs.rename(tmp, path)).is_ok()
+}
+
+/// Deletes a stored `.fastresume` file when a torrent is removed.
+pub fn remove_resume_file(config_dir: str, info_hash: str) needs { std.sys.Fs } {
+    let hash = core.to_ascii_lower(info_hash.trim())
+    if hash.is_empty() { return }
+    let _ = (try std.sys.Fs.remove(resume_file_path(config_dir, hash))).ok()
+}
+
+/// Loads all valid `.fastresume` files from `<config_dir>/resume/` into
+/// `btorrent.AddTorrent` parameters ready for `Session.add`.
+pub fn load_all_resume_files(config_dir: str) -> Vec<btorrent.AddTorrent> needs { std.sys.Fs } {
+    let out: Vec<btorrent.AddTorrent> = []
+    let dir = resume_dir(config_dir)
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return out }
+    for entry in entries {
+        if !entry.name.ends_with(".fastresume") { continue }
+        let full = std.path.join(dir, entry.name)
+        let .Some(raw) = (try std.sys.Fs.read(full)).ok() else { continue }
+        if (try btorrent.AddTorrent.from_resume_data(raw)).ok() is .Some(params) {
+            out.push(move params)
+        }
+    }
+    out
+}
+
+/// Requests fresh resume data for `id` from `btorrent` (`SaveIf.Changed`,
+/// including the info dictionary so magnet torrents persist metadata too).
+pub fn Engine.request_resume_save(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    force: bool,
+) needs { std.sys.Fs } fails { btorrent.Error } {
+    let mode = if force { btorrent.SaveIf.Always } else { btorrent.SaveIf.Changed }
+    e.session.save_resume_data(id, mode, true)?
+}

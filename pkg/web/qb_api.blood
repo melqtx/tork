@@ -1,0 +1,317 @@
+/// qBittorrent WebUI v2 API compatibility shim (`/api/v2/*`).
+/// Allows Sonarr, Radarr, Lidarr, Bazarr, and Prowlarr to connect directly to
+/// `tork-blood web` as a drop-in download client.
+namespace web
+
+@derive(std.Json)
+pub struct QbTorrent {
+    pub hash: str
+    pub name: str
+    pub size: u64
+    pub progress: f64
+    pub dlspeed: u64
+    pub upspeed: u64
+    pub num_seeds: u64
+    pub num_leechs: u64
+    pub state: str
+    pub save_path: str
+    pub category: str
+    pub content_path: str
+}
+
+@derive(std.Json)
+pub struct QbCategory {
+    pub name: str
+    pub savePath: str
+}
+
+/// Dispatches `/api/v2/*` qBittorrent-compatible requests.
+/// Returns `true` if `req.path` was handled, `false` otherwise.
+pub fn Handler.dispatch_qb(
+    h: Handler,
+    req: HttpRequest,
+    mut tx: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    if !req.path.starts_with("/api/v2/") { return false }
+
+    if req.path == "/api/v2/auth/login" {
+        if !h.token.is_empty() {
+            let pass = form_field(req.body, "password") ?? (query_param(req.query, "password") ?? "")
+            if !verify_token(h.token, pass) && !h.is_authorized(req) {
+                write_raw_response(mut tx, 200, "OK", "text/plain; charset=utf-8", "Fails.")
+                return true
+            }
+        }
+        let sid = if h.token.is_empty() { "local" } else { h.token.clone() }
+        tx.push_str("HTTP/1.1 200 OK\r\n")
+        tx.push_str("Content-Type: text/plain; charset=utf-8\r\n")
+        tx.push_str("Set-Cookie: SID=${sid}; Path=/; HttpOnly; SameSite=Strict\r\n")
+        tx.push_str("Content-Length: 3\r\n")
+        tx.push_str("Connection: close\r\n\r\n")
+        tx.push_str("Ok.")
+        return true
+    }
+
+    if !h.is_qb_authorized(req) {
+        write_raw_response(mut tx, 403, "Forbidden", "text/plain; charset=utf-8", "Forbidden")
+        return true
+    }
+
+    if req.path == "/api/v2/app/version" {
+        write_raw_response(mut tx, 200, "OK", "text/plain; charset=utf-8", "v4.6.5")
+        return true
+    }
+    if req.path == "/api/v2/app/webapiVersion" {
+        write_raw_response(mut tx, 200, "OK", "text/plain; charset=utf-8", "2.9.3")
+        return true
+    }
+
+    let sock = daemon.ipc_socket_path(h.config.dir)
+
+    if req.path == "/api/v2/torrents/categories" {
+        let out: Map<str, QbCategory> = Map.new()
+        let defaults: Vec<str> = ["movies", "tv", "anime", "music", "books", "games", "software"]
+        for cat in defaults {
+            let resolved = (try h.config.organization.resolve_dir(h.config.download_dir, cat)).ok() ?? h.config.download_dir.clone()
+            out.insert(cat.clone(), QbCategory { name: cat.clone(), savePath: resolved })
+        }
+        write_json_response(mut tx, 200, "OK", std.json.encode(out))
+        return true
+    }
+
+    if req.path == "/api/v2/torrents/info" {
+        let filter = QbFilter {
+            category: core.to_ascii_lower((query_param(req.query, "category") ?? "").trim()),
+            hashes: core.to_ascii_lower((query_param(req.query, "hashes") ?? "").trim()),
+        }
+        let list = collect_qb_torrents(h, sock, filter)
+        write_json_response(mut tx, 200, "OK", std.json.encode(list))
+        return true
+    }
+
+    if req.method == "POST" && req.path == "/api/v2/torrents/add" {
+        let urls_raw = form_field(req.body, "urls") ?? ""
+        let category = (form_field(req.body, "category") ?? "").trim()
+        let save_path = (form_field(req.body, "savepath") ?? "").trim()
+        let dl_dir = if !save_path.is_empty() {
+            save_path
+        } else {
+            (try h.config.organization.resolve_dir(h.config.download_dir, category)).ok() ?? h.config.download_dir.clone()
+        }
+        let queued: u64 = 0
+        let st = (try config.State.load(h.config.state_path())).ok() ?? config.State.new()
+        for line in urls_raw.lines() {
+            let target = line.trim()
+            if target.is_empty() { continue }
+            let classified = core.classify_input(target)
+            let name = if !classified.name.is_empty() { classified.name } else { target }
+            let _ = daemon.ipc_call(sock, daemon.IpcRequest {
+                op: "add",
+                target: classified.value.clone(),
+                title: name.clone(),
+                category: category.clone(),
+            })
+            st.upsert(config.StateEntry {
+                magnet: classified.value,
+                name,
+                category: category.clone(),
+                download_dir: dl_dir.clone(),
+            })
+            queued += 1
+        }
+        if queued > 0 {
+            let _ = (try st.save(h.config.state_path())).ok()
+        }
+        write_raw_response(mut tx, 200, "OK", "text/plain; charset=utf-8", "Ok.")
+        return true
+    }
+
+    if req.method == "POST" && (
+        req.path == "/api/v2/torrents/pause" ||
+        req.path == "/api/v2/torrents/stop" ||
+        req.path == "/api/v2/torrents/resume" ||
+        req.path == "/api/v2/torrents/start" ||
+        req.path == "/api/v2/torrents/delete"
+    ) {
+        let hashes_raw = (form_field(req.body, "hashes") ?? (query_param(req.query, "hashes") ?? "")).trim()
+        let op = if req.path.ends_with("/delete") {
+            "remove"
+        } else if req.path.ends_with("/pause") || req.path.ends_with("/stop") {
+            "pause"
+        } else {
+            "resume"
+        }
+        let st = (try config.State.load(h.config.state_path())).ok() ?? config.State.new()
+        for hval in hashes_raw.split("|") {
+            let key = core.to_ascii_lower(hval.trim())
+            if key.is_empty() { continue }
+            let _ = daemon.ipc_call(sock, daemon.IpcRequest { op: op.clone(), hash: key.clone(), target: key.clone() })
+            if op == "remove" {
+                let _ = st.remove(key)
+            } else {
+                let paused = op == "pause"
+                for i in 0..st.entries.len() {
+                    if core.to_ascii_lower(st.entries[i].magnet).contains(key) || key == "all" {
+                        st.entries[i].paused = paused
+                    }
+                }
+            }
+        }
+        let _ = (try st.save(h.config.state_path())).ok()
+        write_raw_response(mut tx, 200, "OK", "text/plain; charset=utf-8", "Ok.")
+        return true
+    }
+
+    write_raw_response(mut tx, 404, "Not Found", "text/plain; charset=utf-8", "Not Found")
+    true
+}
+
+priv fn Handler.is_qb_authorized(h: Handler, req: HttpRequest) -> bool {
+    if h.token.is_empty() { return true }
+    if h.is_authorized(req) { return true }
+    match extract_cookie(req.cookie_header, "SID") {
+        .Some(sid) => verify_token(h.token, sid),
+        .None => false,
+    }
+}
+
+priv fn extract_cookie(cookie_header: str, name: str) -> Option<str> {
+    if cookie_header.is_empty() { return .None }
+    for part in cookie_header.split(";") {
+        if core.split_once(part.trim(), "=") is .Some((k, v)) {
+            if k.trim() == name {
+                return .Some(v.trim())
+            }
+        }
+    }
+    .None
+}
+
+priv struct QbFilter {
+    category: str
+    hashes: str
+}
+
+priv fn collect_qb_torrents(
+    h: Handler,
+    sock: str,
+    filter: QbFilter,
+) -> Vec<QbTorrent> needs { std.sys.Fs, std.sys.Net, std.sys.Unix } {
+    let out: Vec<QbTorrent> = []
+    if daemon.ipc_call(sock, daemon.IpcRequest { op: "status" }) is .Some(ipc) {
+        if ipc.ok {
+            for t in ipc.transfers {
+                let hash = if !t.info_hash.is_empty() {
+                    core.to_ascii_lower(t.info_hash)
+                } else {
+                    extract_btih(t.magnet)
+                }
+                if !matches_qb_filter(hash, "", filter) { continue }
+                let progress = t.progress_ppm.to_f64() / 1_000_000.0
+                let qb_state = if t.paused {
+                    if t.progress_ppm >= 1_000_000 { "pausedUP" } else { "pausedDL" }
+                } else if t.state == "seeding" || t.state == "done" {
+                    "uploading"
+                } else if t.download_rate > 0 {
+                    "downloading"
+                } else {
+                    "stalledDL"
+                }
+                out.push(QbTorrent {
+                    hash,
+                    name: t.name.clone(),
+                    size: t.total_wanted,
+                    progress,
+                    dlspeed: t.download_rate,
+                    upspeed: t.upload_rate,
+                    num_seeds: t.seeds.to_u64(),
+                    num_leechs: if t.peers >= t.seeds { (t.peers - t.seeds).to_u64() } else { 0 },
+                    state: qb_state,
+                    save_path: t.save_path.clone(),
+                    category: "",
+                    content_path: std.path.join(t.save_path, t.name),
+                })
+            }
+            return out
+        }
+    }
+
+    let st = (try config.State.load(h.config.state_path())).ok() ?? config.State.new()
+    for e in st.entries {
+        let hash = extract_btih(e.magnet)
+        if !matches_qb_filter(hash, e.category, filter) { continue }
+        let progress = if e.done {
+            1.0
+        } else if e.length > 0 {
+            e.bytes_completed.to_f64() / e.length.to_f64()
+        } else {
+            0.0
+        }
+        let qb_state = if e.paused {
+            if e.done { "pausedUP" } else { "pausedDL" }
+        } else if e.done {
+            "uploading"
+        } else {
+            "stalledDL"
+        }
+        let save_p = if !e.download_dir.is_empty() { e.download_dir.clone() } else { h.config.download_dir.clone() }
+        let content_p = if !e.data_path.is_empty() { e.data_path.clone() } else { std.path.join(save_p, e.name) }
+        out.push(QbTorrent {
+            hash,
+            name: e.name.clone(),
+            size: if e.length > 0 { e.length.to_u64() } else { 0 },
+            progress,
+            dlspeed: 0,
+            upspeed: 0,
+            num_seeds: 0,
+            num_leechs: 0,
+            state: qb_state,
+            save_path: save_p,
+            category: e.category.clone(),
+            content_path: content_p,
+        })
+    }
+    out
+}
+
+priv fn matches_qb_filter(hash: str, category: str, filter: QbFilter) -> bool {
+    if !filter.category.is_empty() && core.to_ascii_lower(category) != filter.category {
+        return false
+    }
+    if !filter.hashes.is_empty() {
+        let matched = for h in filter.hashes.split("|") {
+            let trimmed = h.trim()
+            if !trimmed.is_empty() && hash == trimmed { break true }
+        } else {
+            false
+        }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn extract_btih(magnet: str) -> str {
+    let lower = core.to_ascii_lower(magnet)
+    if (try lower.find("btih:")).ok() is .Some(pos) {
+        let rest = lower[(pos + 5)..lower.len()]
+        let end = (try rest.find("&")).ok() ?? rest.len()
+        return rest[0..end].clone()
+    }
+    lower
+}
+
+/// Extracts a field from `application/x-www-form-urlencoded` OR simple multipart/form-data bodies.
+pub fn form_field(body: str, name: str) -> Option<str> {
+    if body.is_empty() { return .None }
+    // Handle multipart/form-data (`Content-Disposition: form-data; name="<name>"\r\n\r\n<val>\r\n--`).
+    let needle = "name=\"${name}\""
+    if (try body.find(needle)).ok() is .Some(pos) {
+        let after = body[(pos + needle.len())..body.len()]
+        if (try after.find("\r\n\r\n")).ok() is .Some(h_end) {
+            let val_start = after[(h_end + 4)..after.len()]
+            let v_end = (try val_start.find("\r\n--")).ok() ?? val_start.len()
+            return .Some(val_start[0..v_end].trim())
+        }
+    }
+    query_param(body, name)
+}

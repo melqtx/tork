@@ -1,0 +1,59 @@
+namespace stream
+
+test "pick_video_file skips samples and picks largest video" {
+    let files: Vec<FileEntry> = [
+        FileEntry { path: "Movie/Sample/sample.mkv", size: 50 * core.MIB },
+        FileEntry { path: "Movie/Movie.2025.1080p.mkv", size: 4 * core.GIB },
+        FileEntry { path: "Movie/Movie.2025.1080p.en.srt", size: 48 * core.KIB },
+        FileEntry { path: "Movie/Movie.2025.1080p.fr.srt", size: 48 * core.KIB },
+    ]
+    assert(pick_video_file(files) == .Some(1))
+    assert(pick_subtitle_file(files, "Movie/Movie.2025.1080p.mkv") == .Some(2))
+    assert(needs_remux("Movie.2025.1080p.mkv"))
+    assert(!needs_remux("Movie.2025.1080p.mp4"))
+}
+
+test "srt_to_vtt converts timestamps and strips numeric indices" {
+    let srt = "1\r\n00:00:01,500 --> 00:00:04,250\r\nHello world!\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,000\r\nSecond cue\r\n"
+    let vtt = srt_to_vtt(srt)
+    assert(vtt.starts_with("WEBVTT\n\n"))
+    assert(vtt.contains("00:00:01.500 --> 00:00:04.250"))
+    assert(vtt.contains("Hello world!"))
+    assert(vtt.contains("00:00:05.000 --> 00:00:07.000"))
+}
+
+test "parse_byte_range handles explicit, open-ended, suffix, and invalid ranges" {
+    assert(parse_byte_range("bytes=0-1023", 4096) == .Some(ByteRange { start: 0, end: 1023 }))
+    assert(parse_byte_range("bytes=1000-", 4096) == .Some(ByteRange { start: 1000, end: 4095 }))
+    assert(parse_byte_range("bytes=-500", 4096) == .Some(ByteRange { start: 3596, end: 4095 }))
+    assert(parse_byte_range("bytes=0-99999", 4096) == .Some(ByteRange { start: 0, end: 4095 }))
+    assert(parse_byte_range("bytes=5000-6000", 4096) is .None)
+    assert(parse_byte_range("bytes=0-10, 20-30", 4096) is .None)
+}
+
+test "build_media_headers and ffmpeg remux args format 206 Partial Content cleanly" {
+    let hdr = build_media_headers("video/mp4", 1000, .Some(ByteRange { start: 100, end: 199 }))
+    assert(hdr.starts_with("HTTP/1.1 206 Partial Content\r\n"))
+    assert(hdr.contains("Content-Range: bytes 100-199/1000\r\n"))
+    assert(hdr.contains("Content-Length: 100\r\n"))
+
+    let args = build_ffmpeg_remux_args("/tmp/movie.mkv")
+    assert(args.contains("-movflags"))
+    assert(args.contains("pipe:1"))
+    assert(format_hex_u64(0) == "0")
+    assert(format_hex_u64(255) == "ff")
+    assert(format_hex_u64(65536) == "10000")
+}
+
+test "DLNA SSDP parser and AVTransport SOAP builder resolve TV endpoints" {
+    let ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.50:8008/ssdp/device-desc.xml\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
+    assert(parse_ssdp_location(ssdp) == .Some("http://192.168.1.50:8008/ssdp/device-desc.xml"))
+
+    let xml = "<root><device><friendlyName>Living Room TV</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/AVTransport1</controlURL></service></serviceList></device></root>"
+    assert(parse_av_transport_control(xml, "http://192.168.1.50:8008/desc.xml") == .Some(("Living Room TV", "http://192.168.1.50:8008/upnp/control/AVTransport1")))
+
+    let soap = build_set_av_transport_soap("http://192.168.1.4:47919/video?a=1&b=2", "Dune <4K>")
+    assert(soap.contains("SetAVTransportURI"))
+    assert(soap.contains("a=1&amp;b=2"))
+    assert(soap.contains("Dune &amp;lt;4K&amp;gt;"))
+}

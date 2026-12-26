@@ -1,0 +1,9 @@
+/// tork in Blood. Compiler version is pinned to match third_party/btorrent.
+Workspace {
+    members: ["pkg/*", "third_party/btorrent"]
+    toolchain: "0.0.19"
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

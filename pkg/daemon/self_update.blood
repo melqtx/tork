@@ -1,0 +1,176 @@
+/// Full native Blood self-updater: downloads platform archive + .sha256 over
+/// Blood HTTPS, verifies SHA-256 via std.crypto.Sha256, extracts & smoke-tests
+/// the staged binary, backs up state.json, atomically swaps the executable, and
+/// supports instant rollback from `<exe>.prev`.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct UpdateError { pub message: str }
+
+@derive(Eq, Show)
+pub struct UpdateSpec {
+    pub repo: str = "melqtx/tork"
+    pub tag: str
+    pub current_version: str
+    pub config_dir: str
+    pub exe_path: str
+}
+
+@derive(Eq, Show)
+pub struct UpdateOutcome {
+    pub version_output: str
+    pub executable: str
+    pub backup_binary: str
+    pub backup_state: str
+}
+
+/// Runs `<binary_path> --version` and verifies it exits 0 with a `tork ` prefix.
+pub fn smoke_test_binary(binary_path: str) -> str needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command(binary_path)
+    std.sys.arg(mut cmd, "--version")
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: "failed to execute candidate binary" },
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail UpdateError { message: "candidate binary exited with non-zero status" }
+    }
+    let trimmed = out.stdout.trim()
+    if !trimmed.starts_with("tork ") {
+        fail UpdateError { message: "unexpected --version output: '$trimmed'" }
+    }
+    trimmed
+}
+
+/// Atomically replaces `exe_path` with `staged_path` (preserving `0755`
+/// executable permissions), saving the existing binary to `<exe_path>.prev`.
+pub fn replace_executable(exe_path: str, staged_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    if detect_managed_install(exe_path) is .Some(m) {
+        fail UpdateError { message: "managed by ${m.manager}; upgrade with: ${m.hint}" }
+    }
+    let prev_path = "${exe_path}.prev"
+    let tmp_path = "${exe_path}.updating"
+
+    let staged_bytes = try { std.sys.Fs.read(staged_path)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: "could not read staged binary" },
+    }
+    try { std.sys.Fs.write(tmp_path, staged_bytes)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: "could not stage binary next to $exe_path" },
+    }
+    chmod_exec(tmp_path)
+
+    if std.sys.Fs.exists(exe_path) ?? false {
+        if (try std.sys.Fs.read(exe_path)).ok() is .Some(old_bytes) {
+            if (try std.sys.Fs.write(prev_path, old_bytes)).is_ok() {
+                chmod_exec(prev_path)
+            }
+        }
+    }
+    try { std.sys.Fs.rename(tmp_path, exe_path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+            fail UpdateError { message: "atomic replace failed for $exe_path" }
+        }
+    }
+    prev_path
+}
+
+priv fn chmod_exec(path: str) needs { std.sys.Process } {
+    let ch = std.sys.command("chmod")
+    std.sys.arg(mut ch, "0755")
+    std.sys.arg(mut ch, path)
+    let _ = (try std.sys.Process.run_status(ch)).ok()
+}
+
+/// Restores `<exe_path>.prev` over `exe_path` after verifying it passes `--version`.
+pub fn rollback_binary(exe_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let prev_path = "${exe_path}.prev"
+    if !(std.sys.Fs.exists(prev_path) ?? false) {
+        fail UpdateError { message: "no previous binary backup found at $prev_path" }
+    }
+    let ver = smoke_test_binary(prev_path)?
+    let _ = replace_executable(exe_path, prev_path)?
+    ver
+}
+
+/// Downloads `spec.tag` from `spec.repo`, verifies SHA-256, extracts, smoke-tests,
+/// backs up `state.json`, and atomically swaps `spec.exe_path`.
+pub fn install_release_update(
+    spec: UpdateSpec,
+) -> UpdateOutcome needs { std.sys.Fs, std.sys.Process, http.Client } fails { UpdateError } {
+    if detect_managed_install(spec.exe_path) is .Some(m) {
+        fail UpdateError { message: "managed by ${m.manager}; upgrade with: ${m.hint}" }
+    }
+    let .Some(asset) = host_release_asset() else {
+        fail UpdateError { message: "no prebuilt release archive for this platform" }
+    }
+    let base = "https://github.com/${spec.repo}/releases/download/${spec.tag}"
+    let sum_url = "${base}/${asset}.sha256"
+    let arc_url = "${base}/${asset}"
+
+    let .Some(sum_resp) = (try http.execute_with_redirects(http.ClientRequest.get(sum_url), http.RedirectConfig {})).ok() else {
+        fail UpdateError { message: "could not download checksum from $sum_url" }
+    }
+    if !sum_resp.is_ok() {
+        fail UpdateError { message: "release ${spec.tag} has no prebuilt archive for $asset yet" }
+    }
+    let .Some(sum_text) = (try sum_resp.text()).ok() else {
+        fail UpdateError { message: "unreadable checksum response" }
+    }
+    let .Some(want_hash) = parse_sha256_file(sum_text, asset) else {
+        fail UpdateError { message: "invalid SHA-256 checksum file for $asset" }
+    }
+
+    let arc_req = http.ClientRequest.get(arc_url)
+        .with_max_response_bytes(128 * 1024 * 1024)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 30_000 })
+    let .Some(arc_resp) = (try http.execute_with_redirects(arc_req, http.RedirectConfig {})).ok() else {
+        fail UpdateError { message: "could not download archive from $arc_url" }
+    }
+    if !arc_resp.is_ok() {
+        fail UpdateError { message: "release archive download failed for $asset" }
+    }
+    let archive_bytes = arc_resp.bytes()
+    let got_hash = sha256_hex(archive_bytes)
+    if got_hash != want_hash {
+        fail UpdateError { message: "SHA-256 mismatch for $asset (got $got_hash, want $want_hash)" }
+    }
+
+    let stage_dir = std.path.join(spec.config_dir, ".update-stage")
+    let _ = (try std.sys.Fs.make_dir_all(stage_dir)).ok()
+    let archive_path = std.path.join(stage_dir, asset)
+    let archive_vec: Vec<u8> = Vec.with_capacity(archive_bytes.len())
+    for i in 0..archive_bytes.len() { archive_vec.push(archive_bytes[i]) }
+    try { std.sys.Fs.write(archive_path, archive_vec)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: "failed to write staged archive" },
+    }
+
+    let tar_cmd = std.sys.command("tar")
+    std.sys.arg(mut tar_cmd, "-xzf")
+    std.sys.arg(mut tar_cmd, archive_path)
+    std.sys.arg(mut tar_cmd, "-C")
+    std.sys.arg(mut tar_cmd, stage_dir)
+    let tar_out = try { std.sys.Process.run_status(tar_cmd)? } catch {
+        std.sys.IoError { .. } => fail UpdateError { message: "failed to extract release archive with tar" },
+    }
+    if !(tar_out.status is .Code { code: 0 }) {
+        fail UpdateError { message: "tar extraction failed for $asset" }
+    }
+
+    let staged_bin = std.path.join(stage_dir, "tork")
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "0755")
+    std.sys.arg(mut chmod_cmd, staged_bin)
+    let _ = (try std.sys.Process.run_status(chmod_cmd)).ok()
+
+    let ver_out = smoke_test_binary(staged_bin)?
+    let state_bak = backup_state(spec.config_dir, spec.current_version) ?? ""
+    let bin_bak = replace_executable(spec.exe_path, staged_bin)?
+
+    UpdateOutcome {
+        version_output: ver_out,
+        executable: spec.exe_path.clone(),
+        backup_binary: bin_bak,
+        backup_state: state_bak,
+    }
+}

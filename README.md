@@ -14,6 +14,12 @@ row and combine their trackers. Official Linux images have their own browser.
 
 ## Install
 
+### Quick install (macOS & Linux)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/melqtx/tork/main/install.sh | sh
+```
+
 ### macOS (Homebrew)
 
 ```sh
@@ -111,12 +117,34 @@ tork play --player mpv ./video.torrent
 
 ```sh
 tork search -n 5 --json "ubuntu"
-tork add --category linux ./ubuntu.torrent
+tork add "magnet:?xt=urn:btih:..."
 tork status --json
+tork peers
+tork files <hash> --only 0
 tork limits --down 10MB --up 2MB
-tork pause all
-tork resume all
+tork share ./file.mkv
+tork cast ./movie.mp4
+tork install-handler
+tork doctor
+tork stop
+tork update --check
 ```
+
+### Updates
+
+```sh
+tork update                 # install the latest release (stops & restarts session cleanly)
+tork update --check         # check for a newer release without installing
+tork update --version v0.6.1 # install or downgrade to a specific release tag
+tork update --rollback      # restore the previous binary backup
+tork update --mode notify   # auto (default), notify, or off
+```
+
+When `updates: auto` is enabled (the default), the background session checks for
+new releases every 6 hours, verifies SHA-256 checksums, backs up `state.json` to
+`state.before-<ver>.bak`, and applies the update automatically when nothing is
+playing. Homebrew and Nix installs report their package-manager upgrade command
+instead of modifying managed stores.
 
 On macOS and Linux, `add` starts the background session if needed. Use a
 transfer hash from the session to target one download with `pause`, `resume`

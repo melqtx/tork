@@ -1,0 +1,171 @@
+/// Live peer inspection, piece-availability heatmap bucketing, and dynamic
+/// scrub-offset deadlines for streaming video playback.
+namespace engine
+
+@derive(Eq, Show)
+pub struct PeerSnapshot {
+    pub address: str
+    pub client: str
+    pub download_rate: u64
+    pub upload_rate: u64
+    pub seed: bool
+    pub encrypted: bool
+    pub choked: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TorrentFileInfo {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    pub verified: u64
+    pub priority: u8
+}
+
+/// Returns the file list, per-file verified bytes, and priorities (`0` = skipped,
+/// `4` = normal, `7` = top) for `id` once metadata is available.
+pub fn Engine.files(e: Engine, id: btorrent.TorrentId) -> Vec<TorrentFileInfo> fails { btorrent.Error, btorrent.Fault } {
+    let st = e.session.status(id)?
+    if !st.has_metadata { return [] }
+    let meta = btorrent.Metainfo.parse(e.session.metainfo(id)?)?
+    let out: Vec<TorrentFileInfo> = Vec.with_capacity(meta.layout.files.len())
+    for i in 0..meta.layout.files.len() {
+        let f = meta.layout.files[i]
+        if f.pad { continue }
+        let verified: u64 = 0
+        let prio: u8 = 4
+        if i < st.files.len() {
+            verified = st.files[i].verified
+            prio = st.files[i].priority.level
+        }
+        out.push(TorrentFileInfo {
+            index: i.to_u32(),
+            path: f.path.clone(),
+            size: f.size,
+            verified,
+            priority: prio,
+        })
+    }
+    out
+}
+
+/// Updates individual file priorities (`0` = skip / don't download, `1..=7` = priority).
+pub fn Engine.set_file_priority(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    file_index: u32,
+    level: u8,
+) needs { std.sys.Clock } fails { btorrent.Error } {
+    let clamped = if level > 7 { 7u8 } else { level }
+    e.session.set_file_priority(id, file_index, btorrent.Priority { level: clamped })?
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeekTarget {
+    pub file_offset: u64
+    pub begin_piece: u32
+    pub end_piece: u32
+    pub piece_length: u64
+}
+
+/// Returns connected peers for `id` with client names, speeds, and flags.
+pub fn Engine.peers(e: Engine, id: btorrent.TorrentId) -> Vec<PeerSnapshot> fails { btorrent.Error } {
+    let raw = e.session.peers(id)?
+    let out: Vec<PeerSnapshot> = Vec.with_capacity(raw.len())
+    for p in raw {
+        out.push(PeerSnapshot {
+            address: std.text.show(p.address),
+            client: p.client.clone(),
+            download_rate: p.payload_download_rate,
+            upload_rate: p.payload_upload_rate,
+            seed: p.seed,
+            encrypted: p.encrypted,
+            choked: p.remote_choked,
+        })
+    }
+    out
+}
+
+/// Compresses a torrent's verified piece bitfield into `buckets` fill levels
+/// from 0 (empty) to 4 (100% complete) for TUI and Web UI piece heatmaps.
+pub fn piece_bar_buckets(pieces: btorrent.Bitfield, buckets: u64) -> Vec<u8> {
+    let n = if buckets == 0 { 32 } else { buckets }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let total = pieces.len()
+    if total == 0 {
+        for _ in 0..n { out.push(0) }
+        return out
+    }
+    for b in 0..n {
+        let start = (b * total) / n
+        let end = ((b + 1) * total) / n
+        let span = if end > start { end - start } else { 1 }
+        let have: u64 = 0
+        for idx in start..(start + span) {
+            if idx < total && pieces.has(idx) { have += 1 }
+        }
+        let level: u8 = if have == 0 {
+            0
+        } else if have == span {
+            4
+        } else {
+            let pct = (have * 100) / span
+            if pct >= 75 { 3 } else if pct >= 40 { 2 } else { 1 }
+        }
+        out.push(level)
+    }
+    out
+}
+
+/// Renders piece-bar buckets (`0..4`) as a crisp UTF-8 density bar (`·░▒▓█`).
+pub fn render_piece_bar(buckets: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(buckets.len() * 3)
+    for b in buckets {
+        match b {
+            4 => out.push_str("█"),
+            3 => out.push_str("▓"),
+            2 => out.push_str("▒"),
+            1 => out.push_str("░"),
+            _ => out.push_str("·"),
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Dynamically reprioritizes pieces around a playback seek offset:
+///   - First ~4 MiB at `Priority.TOP` with tight 150ms deadlines
+///   - Next ~8 MiB at `READAHEAD_PRIORITY`
+pub fn Engine.seek_playback_offset(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    seek: SeekTarget,
+) needs { std.sys.Clock, std.sys.Fs } fails { btorrent.Error } {
+    if seek.end_piece <= seek.begin_piece { return }
+    let plen = if seek.piece_length == 0 { 1024 * 1024 } else { seek.piece_length }
+    let rel_piece = (seek.file_offset / plen).to_u32()
+    let focus_start = if seek.begin_piece + rel_piece < seek.end_piece {
+        seek.begin_piece + rel_piece
+    } else {
+        seek.end_piece - 1
+    }
+    let top_span = max_seek_u32(2, ((4 * 1024 * 1024) / plen).to_u32())
+    let ra_span = max_seek_u32(4, ((8 * 1024 * 1024) / plen).to_u32())
+    let top_end = min_seek_u32(seek.end_piece, focus_start + top_span)
+    let ra_end = min_seek_u32(seek.end_piece, top_end + ra_span)
+
+    let changes: Vec<(u32, btorrent.Priority)> = []
+    let p = focus_start
+    while p < ra_end {
+        changes.push((p, if p < top_end { btorrent.Priority.TOP } else { READAHEAD_PRIORITY }))
+        p += 1
+    }
+    e.session.set_piece_priorities(id, changes)?
+    let d = focus_start
+    while d < top_end {
+        e.session.set_piece_deadline(id, d, 150_000_000)?
+        d += 1
+    }
+}
+
+priv fn min_seek_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn max_seek_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }

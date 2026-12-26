@@ -1,0 +1,8 @@
+/// Torrent release tag parsing, noise detection, multi-source deduplication,
+/// and quality/swarm scoring. Pure zero-IO logic mirroring internal/rank and
+/// provider.MergeAll.
+Package {
+    name: "search"
+    caps: []
+    deps: [Dep { name: "core" }]
+}

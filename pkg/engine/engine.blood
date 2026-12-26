@@ -1,0 +1,291 @@
+/// High-level BitTorrent engine wrapping nexxeln/btorrent for tork.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum TorrentState {
+    FetchingMeta,
+    Checking,
+    Downloading,
+    Seeding,
+    Done,
+    Paused,
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub download_dir: str = "."
+    pub listen_interfaces: str = "0.0.0.0:0,[::]:0"
+    pub outgoing_interfaces: str = ""
+    pub seed_after_complete: bool = true
+    pub max_connections: i64 = 200
+    pub download_rate_limit: i64 = 0
+    pub upload_rate_limit: i64 = 0
+    pub enable_dht: bool = true
+    pub enable_lsd: bool = true
+    pub enable_upnp: bool = true
+    pub strict_proxy: bool = false
+    pub proxy_host: str = ""
+    pub proxy_port: i64 = 0
+    pub proxy_user: str = ""
+    pub proxy_pass: str = ""
+}
+
+/// Converts tork's engine.Config into a high-throughput btorrent.Config,
+/// tuning parallel multi-tracker announces, multi-router DHT bootstrap, deep
+/// block request pipelining, and contiguous piece extent affinity while
+/// enforcing fail-closed transport isolation for proxies and VPN interfaces.
+pub fn Config.to_btorrent(c: Config) -> btorrent.Config {
+    let settings = btorrent.Settings {
+        user_agent: "tork/0.7.0",
+        handshake_client_version: "tork 0.7.0",
+        listen_interfaces: c.listen_interfaces.clone(),
+        outgoing_interfaces: c.outgoing_interfaces.clone(),
+        connections_limit: c.max_connections,
+        download_rate_limit: c.download_rate_limit,
+        upload_rate_limit: c.upload_rate_limit,
+        enable_dht: c.enable_dht,
+        enable_lsd: c.enable_lsd,
+        enable_upnp: c.enable_upnp,
+        enable_natpmp: c.enable_upnp,
+        // Multi-router DHT + parallel tracker tiers for sub-second magnet metadata & swarm discovery
+        dht_bootstrap_nodes: "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.libtorrent.org:25401",
+        announce_to_all_trackers: true,
+        announce_to_all_tiers: true,
+        prefer_udp_trackers: true,
+        // Fast swarm ramp-up & deep gigabit block request pipelining
+        connection_speed: 120,
+        smooth_connects: false,
+        peer_connect_timeout: 8,
+        max_out_request_queue: 2000,
+        max_allowed_in_request_queue: 4000,
+        max_peer_recv_buffer_size: 8 * 1024 * 1024,
+        send_buffer_watermark: 4 * 1024 * 1024,
+        send_buffer_low_watermark: 512 * 1024,
+        send_buffer_watermark_factor: 150,
+        // Smooth piece completion & NVMe/SSD sequential extent locality
+        prioritize_partial_pieces: true,
+        piece_extent_affinity: true,
+        active_downloads: 12,
+        active_seeds: 20,
+        active_checking: 2,
+    }
+    if !c.outgoing_interfaces.is_empty() {
+        // VPN interface binding: disable UPnP/NAT-PMP so port maps never touch the default route.
+        settings.enable_upnp = false
+        settings.enable_natpmp = false
+    }
+    if c.strict_proxy {
+        settings.enable_dht = false
+        settings.enable_lsd = false
+        settings.enable_upnp = false
+        settings.enable_natpmp = false
+        settings.proxy_type = if c.proxy_user.is_empty() { .Socks5 } else { .Socks5Password }
+        settings.proxy_hostname = c.proxy_host.clone()
+        settings.proxy_port = c.proxy_port
+        settings.proxy_username = c.proxy_user.clone()
+        settings.proxy_password = c.proxy_pass.clone()
+        settings.proxy_hostnames = true
+        settings.proxy_peer_connections = true
+        settings.proxy_tracker_connections = true
+    }
+    btorrent.Config { settings }
+}
+
+/// A loopback-only config with DHT, LSD, UPnP, and NAT-PMP disabled (ideal for tests).
+pub fn loopback_config(download_dir: str) -> Config {
+    Config {
+        download_dir: download_dir.clone(),
+        listen_interfaces: "127.0.0.1:0",
+        enable_dht: false,
+        enable_lsd: false,
+        enable_upnp: false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub info_hash: str
+    pub name: str
+    pub total_done: u64
+    pub total_wanted: u64
+    pub total_upload: u64
+    pub total_download: u64
+    pub seeding_seconds: u64
+    pub progress_ppm: u32
+    pub download_rate: u64
+    pub upload_rate: u64
+    pub peers: u32
+    pub seeds: u32
+    pub piece_bar: Vec<u8>
+    pub state: TorrentState
+    pub paused: bool
+}
+
+/// Maps a btorrent.TorrentStatus into tork's normalized Snapshot view.
+pub fn snapshot_from_status(st: btorrent.TorrentStatus, seed_after_complete: bool) -> Snapshot {
+    let state: TorrentState = if st.paused {
+        .Paused
+    } else {
+        match st.state {
+            .DownloadingMetadata => .FetchingMeta,
+            .CheckingResumeData | .CheckingFiles => .Checking,
+            .Downloading => .Downloading,
+            .Finished => .Done,
+            .Seeding => if seed_after_complete { .Seeding } else { .Done },
+        }
+    }
+    Snapshot {
+        info_hash: st.info_hash.best().hex(),
+        name: st.name.clone(),
+        total_done: st.total_wanted_done,
+        total_wanted: st.total_wanted,
+        total_upload: st.all_time_upload,
+        total_download: st.all_time_download,
+        seeding_seconds: st.seeding_seconds,
+        progress_ppm: st.progress_ppm,
+        download_rate: st.payload_download_rate,
+        upload_rate: st.payload_upload_rate,
+        peers: st.peers,
+        seeds: st.seeds,
+        piece_bar: piece_bar_buckets(st.pieces, 32),
+        state,
+        paused: st.paused,
+    }
+}
+
+/// Live tork engine backed by a btorrent.Session.
+pub struct Engine {
+    pub session: btorrent.Session
+    pub config: Config
+}
+
+pub fn Engine.listen_port(e: Engine) -> u16 { e.session.listen_port() }
+
+pub fn Engine.add_magnet(mut e: Engine, magnet: str, save_dir: str) -> btorrent.TorrentId needs { std.sys.Clock } fails { btorrent.Error, btorrent.Fault } {
+    let dir = if save_dir.is_empty() { e.config.download_dir.clone() } else { save_dir.clone() }
+    let params = btorrent.AddTorrent.from_magnet(magnet, dir)?
+    e.session.add(move params)?.torrent
+}
+
+pub fn Engine.add_torrent_bytes(
+    mut e: Engine,
+    raw: [u8],
+    save_dir: str,
+    move peers: Vec<std.sys.SocketAddr>,
+) -> btorrent.TorrentId needs { std.sys.Clock } fails { btorrent.Error, btorrent.Fault } {
+    let dir = if save_dir.is_empty() { e.config.download_dir.clone() } else { save_dir.clone() }
+    let params = btorrent.AddTorrent.from_torrent(raw, dir)?
+    params.peers = move peers
+    e.session.add(move params)?.torrent
+}
+
+pub fn Engine.pause(mut e: Engine, id: btorrent.TorrentId) needs { std.sys.Fs } fails { btorrent.Error } {
+    e.session.pause(id)?
+}
+
+pub fn Engine.resume(mut e: Engine, id: btorrent.TorrentId) needs { std.sys.Fs } fails { btorrent.Error } {
+    e.session.resume(id)?
+}
+
+pub fn Engine.remove(mut e: Engine, id: btorrent.TorrentId, delete_files: bool) needs { std.sys.Fs } fails { btorrent.Error } {
+    e.session.remove(id, delete_files)?
+}
+
+pub fn Engine.recheck(mut e: Engine, id: btorrent.TorrentId) needs { std.sys.Fs } fails { btorrent.Error } {
+    e.session.recheck(id)?
+}
+
+pub fn Engine.snapshot(e: Engine, id: btorrent.TorrentId) -> Snapshot fails { btorrent.Error } {
+    let st = e.session.status(id)?
+    snapshot_from_status(st, e.config.seed_after_complete)
+}
+
+/// Updates file priorities in place: excluded file indices are set to SKIP, all
+/// other files are set to NORMAL.
+pub fn Engine.set_file_selection(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    total_files: u64,
+    excluded: [u64],
+) needs { std.sys.Clock } fails { btorrent.Error } {
+    let priorities: Vec<btorrent.Priority> = Vec.with_capacity(total_files)
+    for i in 0..total_files {
+        let skip = contains_u64(excluded, i)
+        priorities.push(if skip { btorrent.Priority.SKIP } else { btorrent.Priority.NORMAL })
+    }
+    e.session.set_file_priorities(id, priorities)?
+}
+
+priv fn contains_u64(items: [u64], target: u64) -> bool {
+    for x in items {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Applies fast-start playback piece priorities and tight deadlines to head and
+/// tail pieces for immediate video playback start.
+pub fn Engine.prioritize_for_playback(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    begin_piece: u32,
+    end_piece: u32,
+    piece_length: u64,
+) needs { std.sys.Clock, std.sys.Fs } fails { btorrent.Error } {
+    let plan = plan_playback_pieces(begin_piece, end_piece, piece_length)
+    let changes = playback_priority_changes(plan)
+    e.session.set_piece_priorities(id, changes)?
+
+    // Tight 200ms deadlines on head and tail pieces so moov/Cues + first frame arrive first.
+    let p = plan.head_begin
+    while p < plan.head_end {
+        e.session.set_piece_deadline(id, p, 200_000_000)?
+        p += 1
+    }
+    let t = plan.tail_begin
+    while t < plan.file_end {
+        e.session.set_piece_deadline(id, t, 200_000_000)?
+        t += 1
+    }
+}
+
+pub const ACTIVE_POLL_NS: u64 = 5_000_000
+pub const IDLE_POLL_NS: u64 = 35_000_000
+
+/// Returns an adaptive alert-poll interval: 5ms during active transfers for
+/// crisp latency and throughput, backing off to 35ms when idle so IPC commands
+/// and TUI keypresses still respond nearly instantaneously.
+pub fn adaptive_alert_wait_ns(has_active: bool) -> u64 {
+    if has_active { ACTIVE_POLL_NS } else { IDLE_POLL_NS }
+}
+
+/// Applies live session-wide download and upload rate limits (bytes/sec; 0 = unlimited)
+/// without restarting the btorrent session or dropping connected peers.
+pub fn Engine.set_limits(
+    mut e: Engine,
+    download_bps: i64,
+    upload_bps: i64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, btorrent.device.Device } fails { btorrent.Error } {
+    let dl = if download_bps < 0 { 0 } else { download_bps }
+    let ul = if upload_bps < 0 { 0 } else { upload_bps }
+    e.config.download_rate_limit = dl
+    e.config.upload_rate_limit = ul
+    let s = e.session.settings()
+    s.download_rate_limit = dl
+    s.upload_rate_limit = ul
+    e.session.apply(move s)?
+}
+
+/// Sets per-torrent download and upload rate limits in bytes/sec (0 = unlimited).
+pub fn Engine.set_torrent_limits(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    download_bps: u64,
+    upload_bps: u64,
+) fails { btorrent.Error } {
+    e.session.set_limits(id, download_bps, upload_bps)?
+}
+
+pub fn Engine.stop(move e: Engine) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, btorrent.device.Device } {
+    e.session.stop()
+}

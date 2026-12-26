@@ -1,0 +1,8 @@
+/// Configuration, persistent download state with last-good recovery,
+/// category folder organization, and SOCKS5 proxy route validation.
+Package {
+    name: "config"
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs]
+    deps: [Dep { name: "core" }]
+}

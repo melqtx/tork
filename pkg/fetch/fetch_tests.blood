@@ -1,0 +1,124 @@
+namespace fetch
+
+test "url_encode_space and clean_yts_query" {
+    assert(url_encode_space("ubuntu 24.04 lts") == "ubuntu%2024.04%20lts")
+    assert(clean_yts_query("Dune: Part Two 2160p REMUX x265 HDR") == "Dune Part Two")
+    assert(clean_yts_query("1080p x265") == "1080p x265")
+}
+
+test "parse_knaben_json decodes hits and fills missing magnet" {
+    let body = """
+{"hits":[
+  {"title":"Ubuntu.24.04.Desktop.amd64.iso","hash":"0123456789abcdef0123456789abcdef01234567","bytes":5900000000,"seeders":420,"peers":18},
+  {"title":"EmptyHit","hash":""}
+]}
+"""
+    let hits = parse_knaben_json(body)
+    assert(hits.len() == 1)
+    assert(hits[0].title == "Ubuntu.24.04.Desktop.amd64.iso")
+    assert(hits[0].seeders == 420)
+    assert(hits[0].size == 5900000000)
+    assert(hits[0].magnet.starts_with("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"))
+}
+
+test "parse_yts_json expands movie qualities into ranked-ready results" {
+    let body = """
+{"status":"ok","data":{"movie_count":1,"movies":[
+  {"title_long":"Big Buck Bunny (2008)","torrents":[
+    {"hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","quality":"1080p","size_bytes":1500000000,"seeds":95,"peers":12},
+    {"hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","quality":"2160p","size_bytes":4200000000,"seeds":40,"peers":5}
+  ]}
+]}}
+"""
+    let hits = parse_yts_json(body)
+    assert(hits.len() == 2)
+    assert(hits[0].provider == "yts")
+    assert(hits[0].category == "movies")
+    assert(hits[0].title == "Big Buck Bunny (2008) [1080p] [YTS]")
+    assert(hits[1].size == 4200000000)
+}
+
+test "parse_tpb_json handles string numbers, skips zero hash, and marks vip trusted" {
+    let body = """
+[
+  {"id":"0","name":"No results returned","info_hash":"0000000000000000000000000000000000000000","seeders":"0","leechers":"0","size":"0","status":""},
+  {"id":"42","name":"Debian.12.netinst.iso","info_hash":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","seeders":"150","leechers":"9","size":"660000000","status":"vip"}
+]
+"""
+    let hits = parse_tpb_json(body)
+    assert(hits.len() == 1)
+    assert(hits[0].info_hash == "cccccccccccccccccccccccccccccccccccccccc")
+    assert(hits[0].seeders == 150)
+    assert(hits[0].leechers == 9)
+    assert(hits[0].size == 660000000)
+    assert(hits[0].trusted)
+}
+
+test "parse_nyaa_rss and parse_rss_xml decode Nyaa and Torznab XML feeds" {
+    let xml = """
+<rss><channel>
+  <item>
+    <title>[SubsPlease] Frieren - 01 (1080p) &amp; Subs</title>
+    <nyaa:infoHash>dddddddddddddddddddddddddddddddddddddddd</nyaa:infoHash>
+    <nyaa:seeders>320</nyaa:seeders>
+    <nyaa:leechers>14</nyaa:leechers>
+    <nyaa:size>1.4 GiB</nyaa:size>
+    <nyaa:trusted>Yes</nyaa:trusted>
+  </item>
+  <item>
+    <title>Arch Linux ISO</title>
+    <torznab:attr name="infohash" value="eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" />
+    <torznab:attr name="seeders" value="88" />
+    <torznab:attr name="size" value="900000000" />
+  </item>
+</channel></rss>
+"""
+    let hits = parse_nyaa_rss(xml)
+    assert(hits.len() == 2)
+    assert(hits[0].title == "[SubsPlease] Frieren - 01 (1080p) & Subs")
+    assert(hits[0].seeders == 320)
+    assert(hits[0].trusted)
+    assert(hits[0].size > core.GIB)
+    assert(hits[1].info_hash == "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")
+    assert(hits[1].seeders == 88)
+}
+
+test "parse_eztv_json filters TV episodes by query" {
+    let body = """
+{"torrents":[
+  {"title":"Severance S02E01 1080p WEB-DL","hash":"1111111111111111111111111111111111111111","magnet_url":"magnet:?xt=urn:btih:1111111111111111111111111111111111111111","size_bytes":"1800000000","seeds":140,"peers":20},
+  {"title":"Other Show S01E01","hash":"2222222222222222222222222222222222222222","magnet_url":"magnet:?xt=urn:btih:2222222222222222222222222222222222222222","size_bytes":"500000000","seeds":10,"peers":2}
+]}
+"""
+    let hits = parse_eztv_json(body, "severance s02e01")
+    assert(hits.len() == 1)
+    assert(hits[0].provider == "eztv")
+    assert(hits[0].category == "tv")
+    assert(hits[0].seeders == 140)
+}
+
+test "search cache stores, hits within TTL, and expires cleanly" {
+    provide { std.sys.MemFs } {
+        let items: Vec<search.Result> = [
+            search.Result {
+                title: "Ubuntu.24.04.iso",
+                info_hash: "1111111111111111111111111111111111111111",
+                magnet: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+                size: 5 * core.GIB,
+                seeders: 120,
+                provider: "knaben",
+            },
+        ]
+        let ranked = search.rank_results("ubuntu", move items, core.RankingWeights {})
+        cache_store("/tork", "  Ubuntu  ", 1000, ranked)
+
+        let hit = cache_lookup("/tork", "ubuntu", 1200, core.RankingWeights {})
+        assert(hit is .Some(_))
+        if hit is .Some(s) {
+            assert(s.results.len() == 1)
+            assert(s.outcomes[0].provider == "cache")
+        }
+        // Expired past 600s TTL must miss.
+        assert(cache_lookup("/tork", "ubuntu", 2000, core.RankingWeights {}) is .None)
+    }
+}

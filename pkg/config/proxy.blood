@@ -1,0 +1,105 @@
+/// Strict SOCKS5 proxy URL validation with credential redaction.
+/// Mirrors internal/proxy/proxy.go: never echoes raw URLs or passwords in errors.
+namespace config
+
+@derive(Eq, Show)
+pub struct ProxyError { pub message: str }
+
+@derive(Eq, Show)
+pub struct ProxyRoute {
+    pub enabled: bool = false
+    pub has_credentials: bool = false
+    pub host: str = ""
+    pub port: u16 = 0
+    pub username: str = ""
+    pub password: str = ""
+    pub endpoint: str = ""
+}
+
+/// Validates a `socks5://` or `socks5h://` URL. Empty string disables proxying.
+pub fn parse_proxy(raw: str) -> ProxyRoute fails { ProxyError } {
+    let s = raw.trim()
+    if s.is_empty() { return ProxyRoute {} }
+
+    let .Some((scheme_raw, rest)) = core.split_once(s, "://") else {
+        fail ProxyError { message: "invalid SOCKS5 proxy URL" }
+    }
+    let scheme = core.to_ascii_lower(scheme_raw)
+    if scheme != "socks5" && scheme != "socks5h" {
+        fail ProxyError { message: "proxy scheme must be socks5 or socks5h" }
+    }
+    if rest.contains("/") || rest.contains("?") || rest.contains("#") {
+        fail ProxyError { message: "SOCKS5 proxy must not include a path, query, or fragment" }
+    }
+
+    let (auth_part, host_port, has_auth) = match core.rsplit_once(rest, "@") {
+        .Some(pair) => (pair.0, pair.1, true),
+        .None => ("", rest, false),
+    }
+
+    let username = ""
+    let password = ""
+    if has_auth {
+        let (u_raw, p_raw) = match core.split_once(auth_part, ":") {
+            .Some(pair) => (pair.0, pair.1),
+            .None => (auth_part, ""),
+        }
+        username = core.percent_decode_query(u_raw)
+        password = core.percent_decode_query(p_raw)
+        if username.is_empty() {
+            fail ProxyError { message: "SOCKS5 proxy username is empty" }
+        }
+        if username.len() > 255 {
+            fail ProxyError { message: "SOCKS5 proxy username must be at most 255 bytes" }
+        }
+        if password.len() > 255 {
+            fail ProxyError { message: "SOCKS5 proxy password must be at most 255 bytes" }
+        }
+    }
+
+    let (host, port_str) = split_host_port(host_port)?
+    if host.is_empty() {
+        fail ProxyError { message: "SOCKS5 proxy host is required" }
+    }
+
+    let port: u16 = if port_str.is_empty() {
+        1080
+    } else {
+        let parsed = (try std.num.parse_u64(port_str)).ok()
+        match parsed {
+            .Some(n) if n >= 1 && n <= 65535 => n.to_u16(),
+            _ => fail ProxyError { message: "SOCKS5 proxy port must be between 1 and 65535" },
+        }
+    }
+
+    let endpoint = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    ProxyRoute {
+        enabled: true,
+        has_credentials: has_auth,
+        host,
+        port,
+        username,
+        password,
+        endpoint,
+    }
+}
+
+priv fn split_host_port(hp: str) -> (str, str) fails { ProxyError } {
+    if hp.is_empty() {
+        fail ProxyError { message: "SOCKS5 proxy host is required" }
+    }
+    if hp.starts_with("[") {
+        let .Some((inside, tail)) = core.split_once(hp[1..hp.len()].clone(), "]") else {
+            fail ProxyError { message: "invalid SOCKS5 proxy URL" }
+        }
+        if tail.is_empty() { return (inside, "") }
+        if !tail.starts_with(":") {
+            fail ProxyError { message: "invalid SOCKS5 proxy URL" }
+        }
+        return (inside, tail[1..tail.len()].clone())
+    }
+    match core.rsplit_once(hp, ":") {
+        .Some((h, p)) => (h, p),
+        .None => (hp.clone(), ""),
+    }
+}

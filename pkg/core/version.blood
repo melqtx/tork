@@ -1,0 +1,104 @@
+/// Semantic version parsing, ordering, and GitHub release redirect tag extraction.
+/// Mirrors internal/updater/updater.go with zero IO dependencies.
+namespace core
+
+@derive(Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub prerelease: str
+}
+
+/// Parses a semver string such as "v0.6.1", "0.7.0-rc1", or "v1.2.3+build".
+pub fn Version.parse(raw: str) -> Option<Version> {
+    let trimmed = raw.trim()
+    let s = if trimmed.starts_with("v") { trimmed[1..trimmed.len()].clone() } else { trimmed }
+    if s.is_empty() { return .None }
+    let no_build = match split_once(s, "+") {
+        .Some(pair) => pair.0,
+        .None => s,
+    }
+    let (nums, pre) = match split_once(no_build, "-") {
+        .Some(pair) => (pair.0, pair.1),
+        .None => (no_build, ""),
+    }
+    let parts = nums.split(".")
+    if parts.len() != 3 { return .None }
+    let major = (try std.num.parse_u64(parts[0])).ok()?
+    let minor = (try std.num.parse_u64(parts[1])).ok()?
+    let patch = (try std.num.parse_u64(parts[2])).ok()?
+    .Some(Version { major, minor, patch, prerelease: pre })
+}
+
+pub fn Version.text(v: Version) -> str {
+    if v.prerelease.is_empty() {
+        "${v.major}.${v.minor}.${v.patch}"
+    } else {
+        "${v.major}.${v.minor}.${v.patch}-${v.prerelease}"
+    }
+}
+
+pub fn Version.tag(v: Version) -> str { "v${v.text()}" }
+
+/// Reports whether `v` is strictly newer than `other`.
+/// A final release ranks ahead of a prerelease with the same major.minor.patch.
+pub fn Version.after(v: Version, other: Version) -> bool {
+    if v.major != other.major { return v.major > other.major }
+    if v.minor != other.minor { return v.minor > other.minor }
+    if v.patch != other.patch { return v.patch > other.patch }
+    if v.prerelease == other.prerelease { return false }
+    if v.prerelease.is_empty() { return true }
+    if other.prerelease.is_empty() { return false }
+    v.prerelease > other.prerelease
+}
+
+/// Reports whether `candidate` parses as a strictly newer semver than `current`.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    let .Some(c) = Version.parse(candidate) else { return false }
+    let .Some(cur) = Version.parse(current) else { return false }
+    c.after(cur)
+}
+
+/// Extracts a release tag from GitHub's `/releases/latest` redirect `Location`
+/// header (e.g. `https://github.com/melqtx/tork/releases/tag/v0.7.0/`).
+pub fn tag_from_redirect(location: str) -> Option<str> {
+    let loc = location.trim()
+    let end = loc.len()
+    while end > 0 && loc.byte(end - 1) == '/' { end -= 1 }
+    let trimmed = loc[0..end].clone()
+    let (_, after_tag) = rsplit_once(trimmed, "/tag/")?
+    let clean = match split_once(after_tag, "?") {
+        .Some(pair) => pair.0,
+        .None => after_tag,
+    }
+    let clean = match split_once(clean, "#") {
+        .Some(pair) => pair.0,
+        .None => clean,
+    }
+    let v = Version.parse(clean)?
+    .Some(v.tag())
+}
+
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let idx = (try s.find(sep)).ok()?
+    .Some((s[0..idx].clone(), s[idx + sep.len()..s.len()].clone()))
+}
+
+pub fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    if sep.is_empty() || sep.len() > s.len() { return .None }
+    let last: Option<u64> = .None
+    let pos: u64 = 0
+    loop {
+        if pos + sep.len() > s.len() { break }
+        match (try s.find_from(sep, pos)).ok() {
+            .Some(found) => {
+                last = .Some(found)
+                pos = found + 1
+            }
+            .None => break,
+        }
+    }
+    let idx = last?
+    .Some((s[0..idx].clone(), s[idx + sep.len()..s.len()].clone()))
+}

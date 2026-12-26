@@ -1,0 +1,13 @@
+/// Background automation (watch folder & RSS rules), UNIX-socket daemon IPC,
+/// and full native self-updater (download, SHA-256 verify, smoke test, swap, rollback).
+Package {
+    name: "daemon"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "config", caps: [.Env, .Fs] }
+        Dep { name: "fetch", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

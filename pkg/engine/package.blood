@@ -1,0 +1,11 @@
+/// tork's BitTorrent engine in Blood, powered by third_party/btorrent.
+Package {
+    name: "engine"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "btorrent", caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true },
+        Dep { name: "core" },
+    ]
+    ffi: Ffi {}
+}

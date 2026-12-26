@@ -1,0 +1,166 @@
+namespace tui
+
+test "tui app handles typing, sorting, zero-seed filter, navigation, and render" {
+    let cfg = config.Config.default("/tork")
+    let app = App.new("0.7.0", move cfg, config.State.new())
+
+    assert(app.handle_key(.Char('u')) == .None)
+    assert(app.handle_key(.Char('b')) == .None)
+    assert(app.query == "ub")
+    assert(app.handle_key(.Enter) == .SubmitSearch)
+
+    let items: Vec<search.Result> = [
+        search.Result {
+            title: "Ubuntu.24.04.iso",
+            info_hash: "1111111111111111111111111111111111111111",
+            magnet: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+            size: 5 * core.GIB,
+            seeders: 50,
+            provider: "knaben",
+        },
+        search.Result {
+            title: "Ubuntu.Old.iso",
+            info_hash: "2222222222222222222222222222222222222222",
+            magnet: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+            size: 2 * core.GIB,
+            seeders: 0,
+            provider: "tpb",
+        },
+    ]
+    let ranked = search.rank_results("ubuntu", move items, core.RankingWeights {})
+    app.set_results(move ranked, [])
+
+    assert(app.screen == .Results)
+    assert(app.visible.len() == 2)
+    let _ = app.handle_key(.Char('z'))
+    assert(app.visible.len() == 1)
+
+    let _ = app.handle_key(.Char('o'))
+    assert(app.sort_mode == .Seeders)
+
+    let frame = app.render(110, 30)
+    assert(frame.contains("Ubuntu.24.04.iso"))
+    assert(frame.contains("results"))
+    assert(frame.contains("release"))
+    assert(frame.contains("╭"))
+    assert(frame.contains("╰"))
+
+    assert(app.handle_key(.Char('d')) == .QueueSelected)
+    assert(app.handle_key(.Char('y')) == .CopyMagnetSelected)
+    assert(app.handle_key(.Char('q')) == .Quit)
+
+    // Verify original cozy Home screen has animated cat mascot, mint wordmark, and NO linux isos.
+    let home = App.new("0.7.0", config.Config.default("/tork"), config.State.new())
+    let hframe = home.render(100, 30)
+    assert(hframe.contains("( ^.^ )"))
+    assert(hframe.contains("you name it, the cat fetches it"))
+    assert(hframe.contains("downloads"))
+    assert(hframe.contains("sources"))
+    assert(!hframe.contains("linux isos"))
+
+    // Verify cat blinks on tick 46
+    home.tick = 46
+    let blink_frame = home.render(100, 30)
+    assert(blink_frame.contains("( -.- )"))
+}
+
+test "decode_key parses arrows, ctrl keys, and printable ascii" {
+    assert(decode_key([27u8, 91u8, 65u8]) == .Some(.Up))
+    assert(decode_key([27u8, 91u8, 66u8]) == .Some(.Down))
+    assert(decode_key([27u8, 91u8, 67u8]) == .Some(.Right))
+    assert(decode_key([27u8, 91u8, 68u8]) == .Some(.Left))
+    assert(decode_key([3u8]) == .Some(.CtrlC))
+    assert(decode_key([13u8]) == .Some(.Enter))
+    assert(decode_key([113u8]) == .Some(.Char('q')))
+    assert(decode_key([21u8]) == .Some(.CtrlU))
+    assert(decode_key([27u8, 91u8, 53u8, 126u8]) == .Some(.PageUp))
+    assert(decode_key([27u8, 91u8, 54u8, 126u8]) == .Some(.PageDown))
+}
+
+test "widgets: visible_width, line_gauge, sparklines, eta, and inspector tabs" {
+    assert(visible_width("${C_BRAND}hello · world${RESET}") == 13)
+    assert(truncate_cols("abcdef", 4) == "abc…")
+    assert(render_sparkline([0, 100, 500, 1000]) == "▁▁▄█")
+    assert(render_mini_bar([4, 3, 2, 1, 0]) == "█▓▒░·")
+    assert(format_pct_precise(1_000_000) == "100%")
+    assert(format_pct_precise(425_000) == "42.5%")
+    assert(format_eta(50 * core.MIB, 100 * core.MIB, 2 * core.MIB, "downloading", false) == "25s")
+    assert(format_eta(100, 100, 0, "seeding", false) == "done")
+    assert(braille_spinner(0) == "⠋")
+    assert(braille_spinner(1) == "⠙")
+
+    let gauge = render_line_gauge(500_000, 10, "downloading", 3, GaugeFlags {})
+    assert(gauge.contains("━"))
+    assert(gauge.contains("─"))
+    assert(!gauge.contains("█"))
+
+    let cfg = config.Config.default("/tork")
+    let app = App.new("0.7.0", move cfg, config.State.new())
+    app.daemon_live = true
+    app.screen = .Downloads
+    app.typing = false
+    let empty_frame = app.render(100, 30)
+    assert(empty_frame.contains("nothing downloading yet"))
+    assert(empty_frame.contains("~"))
+
+    app.down_history = [100_000, 500_000, 2_000_000]
+    app.live_transfers = [
+        daemon.IpcTransfer {
+            info_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            name: "BigBuckBunny.mp4",
+            magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            state: "downloading",
+            progress_ppm: 500_000,
+            total_done: 50 * core.MIB,
+            total_wanted: 100 * core.MIB,
+            download_rate: 2 * core.MIB,
+            upload_rate: 128 * core.KIB,
+            peers: 12,
+            seeds: 8,
+            paused: false,
+            save_path: "/dl",
+            piece_bar: [4, 4, 2, 0],
+            peers_list: [
+                daemon.IpcPeer {
+                    address: "203.0.113.5:51413",
+                    client: "qBittorrent 5.0",
+                    download_rate: 1 * core.MIB,
+                    upload_rate: 0,
+                    seed: true,
+                    encrypted: true,
+                    choked: false,
+                },
+            ],
+        },
+    ]
+    let frame = app.render(120, 32)
+    assert(frame.contains("throughput"))
+    assert(frame.contains("transfers"))
+    assert(frame.contains("inspector"))
+    assert(frame.contains("BigBuckBunny.mp4"))
+    assert(frame.contains("50.0%"))
+    assert(frame.contains("25s"))
+    assert(frame.contains("▪"))
+
+    // Cycle inspector tabs: Overview -> Peers (triggers on-demand peer fetch) -> Files
+    assert(app.handle_key(.Char('i')) == .RefreshDaemon)
+    assert(app.inspector_tab == .Peers)
+    let peers_frame = app.render(120, 32)
+    assert(peers_frame.contains("qBittorrent 5.0"))
+    assert(peers_frame.contains("203.0.113.5:51413"))
+
+    assert(app.handle_key(.Char('i')) == .LoadSelectedFiles)
+    assert(app.inspector_tab == .Files)
+    app.selected_files = [
+        daemon.IpcFile { index: 0, path: "BigBuckBunny.mp4", size: 100 * core.MIB, verified: 50 * core.MIB, priority: 4 },
+    ]
+    let files_frame = app.render(120, 32)
+    assert(files_frame.contains("BigBuckBunny.mp4"))
+    assert(files_frame.contains("norm"))
+
+    // Toast expires cleanly after advance_tick countdown
+    app.set_toast("copied")
+    assert(app.status_msg == "copied")
+    for _ in 0..36 { app.advance_tick() }
+    assert(app.status_msg.is_empty())
+}
