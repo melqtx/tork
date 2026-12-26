@@ -49,6 +49,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui pkg/cli
           blood lint pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui pkg/cli
           blood test --engine native pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui
