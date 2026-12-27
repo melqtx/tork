@@ -1,0 +1,624 @@
+/// Pure-Blood RFC 1928 + RFC 1929 SOCKS5h (`ATYP=0x03` remote DNS) HTTP/1.1 +
+/// HTTPS (TLS 1.3 via `tls.io`) transport so `proxy.socks5` routes BOTH search
+/// / Torznab / Prowlarr / Jackett / RSS / `.torrent` fetches AND BitTorrent
+/// traffic through the exact same strict fail-closed privacy path.
+namespace fetch
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16 = 0
+    pub body: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SimpleReq {
+    pub method: str = "GET"
+    pub url: str
+    pub body: str = ""
+    pub content_type: str = ""
+    pub api_key: str = ""
+    pub accept: str = ""
+}
+
+/// Fetches raw binary bytes (e.g. `.torrent` files or release archives) over
+/// HTTP/HTTPS with redirect support, routing strictly through `proxy` (SOCKS5h +
+/// TLS 1.3) when `proxy.enabled` is true so zero direct IP/DNS queries leak.
+pub fn fetch_bytes(
+    proxy: config.ProxyRoute,
+    url: str,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
+    if proxy.enabled {
+        return socks5_http_bytes_redirects(proxy, url, 5)
+    }
+    let req = http.ClientRequest.get(url)
+        .with_max_response_bytes(128 * 1024 * 1024)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 120_000, idle_ms: 25_000 })
+    let req = (try req.clone().with_header("User-Agent", USER_AGENT)).ok() ?? req
+    let resp = (try http.execute_with_redirects(req, http.RedirectConfig {})).ok()?
+    if !resp.is_ok() { return .None }
+    let slice = resp.bytes()
+    let out: Vec<u8> = Vec.with_capacity(slice.len())
+    for b in slice { out.push(b) }
+    .Some(out)
+}
+
+/// Resolves the latest GitHub release tag for `repo`, routing strictly through
+/// `proxy` (SOCKS5h) when configured or direct HTTPS otherwise.
+pub fn latest_release_tag_via(
+    proxy: config.ProxyRoute,
+    repo: str,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
+    if !proxy.enabled {
+        return latest_release_tag(repo)
+    }
+    let reply = socks5_http_roundtrip(proxy, SimpleReq {
+        url: "https://api.github.com/repos/${repo}/releases/latest",
+        accept: "application/vnd.github+json",
+    })
+    if reply.status < 200 || reply.status >= 300 || reply.body.is_empty() {
+        return .None
+    }
+    let raw = std.bytes.of_str(reply.body)
+    let cur = std.json.Cursor.new(raw)
+    let tag: Option<str> = try { .Some(cur.field("tag_name")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    tag
+}
+
+/// Live fail-closed SOCKS5 reachability & authentication probe for `tork doctor --proxy-check`.
+pub fn probe_socks5(
+    proxy: config.ProxyRoute,
+) -> Result<str, str> needs { std.sys.Net, http.HostLookup } {
+    if !proxy.enabled {
+        return .Ok("direct (no proxy configured)")
+    }
+    let .Some(proxy_addr) = resolve_proxy_addr(proxy.host, proxy.port) else {
+        return .Err("could not resolve proxy host '${proxy.host}'")
+    }
+    let .Some(fd) = (try std.sys.Net.connect(proxy_addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))).ok() else {
+        return .Err("could not connect to ${proxy.endpoint}")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let has_auth = !proxy.username.is_empty() || !proxy.password.is_empty()
+    let greet: Vec<u8> = if has_auth { [5u8, 2u8, 0u8, 2u8] } else { [5u8, 1u8, 0u8] }
+    if (try std.sys.Net.send(fd, greet)).is_err() {
+        return .Err("failed sending SOCKS5 greeting to ${proxy.endpoint}")
+    }
+    let rep = std.bytes.Bytes.with_capacity(8)
+    let n = (try std.sys.Net.recv_upto(fd, mut rep, 2)).ok() ?? 0
+    if n < 2 || rep.view_of()[0] != 5u8 {
+        return .Err("non-SOCKS5 reply from ${proxy.endpoint}")
+    }
+    let method = rep.view_of()[1]
+    if method == 2u8 {
+        if !has_auth {
+            return .Err("${proxy.endpoint} requires username/password authentication")
+        }
+        let u = std.bytes.of_str(proxy.username)
+        let p = std.bytes.of_str(proxy.password)
+        if u.len() > 255 || p.len() > 255 {
+            return .Err("proxy credentials exceed RFC 1929 limit")
+        }
+        let auth = std.bytes.Bytes.with_capacity(3 + u.len() + p.len())
+        auth.push_byte(1u8)
+        auth.push_byte(u.len().to_u8())
+        auth.push_bytes(u)
+        auth.push_byte(p.len().to_u8())
+        auth.push_bytes(p)
+        if (try std.sys.Net.send(fd, auth.view_of())).is_err() {
+            return .Err("failed sending SOCKS5 credentials to ${proxy.endpoint}")
+        }
+        let arep = std.bytes.Bytes.with_capacity(8)
+        let an = (try std.sys.Net.recv_upto(fd, mut arep, 2)).ok() ?? 0
+        if an < 2 || arep.view_of()[1] != 0u8 {
+            return .Err("SOCKS5 authentication rejected by ${proxy.endpoint}")
+        }
+        return .Ok("${proxy.endpoint} reachable (SOCKS5 + auth OK)")
+    }
+    if method != 0u8 {
+        return .Err("${proxy.endpoint} rejected SOCKS5 auth method (${method})")
+    }
+    .Ok("${proxy.endpoint} reachable (SOCKS5 handshake OK)")
+}
+
+priv fn socks5_http_bytes_redirects(
+    proxy: config.ProxyRoute,
+    url: str,
+    max_hops: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let cur = url.clone()
+    let hop: u64 = 0
+    while hop <= max_hops {
+        let (status, loc, body) = socks5_http_bytes_once(proxy, cur)?
+        if status >= 200 && status < 300 {
+            return .Some(body)
+        }
+        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && !loc.is_empty() {
+            cur = loc
+            hop += 1
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn socks5_http_bytes_once(
+    proxy: config.ProxyRoute,
+    url: str,
+) -> Option<(u16, str, Vec<u8>)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some((is_tls, host, port, path_q)) = parse_http_url_parts(url) else { return .None }
+    if host.len() == 0 || host.len() > 255 { return .None }
+    let proxy_addr = resolve_proxy_addr(proxy.host, proxy.port)?
+    let fd = (try std.sys.Net.connect(proxy_addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))).ok()?
+    if !socks5_handshake(fd, proxy, host, port) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let deadline = std.sys.Clock.now() + 60_000_000_000
+    let sock_res: Option<http.Socket> = if is_tls {
+        let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+        let roots = match (try tls.TrustStore.system()) {
+            .Ok(r) => r,
+            .Err(_) => { std.sys.Net.close_quiet(move fd); return .None }
+        }
+        let sni = match (try tls.ServerName.parse(host)) {
+            .Ok(s) => s,
+            .Err(_) => { std.sys.Net.close_quiet(move fd); return .None }
+        }
+        let seed: [u8; 32] = [0u8; 32]
+        if (try std.sys.Random.bytes(32)).ok() is .Some(rb) {
+            for idx in 0..32u64 { if idx < rb.len() { seed[idx] = rb[idx] } }
+        }
+        let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: sni, roots, alpn: ["http/1.1"] }, move fd, seed, std.time.Timestamp { ns: std.time.wall_ns() })
+        try { .Some(http.Socket.handshake(move hs, deadline)?) } catch {
+            std.sys.IoError { .. } => .None,
+            err => { let _ = err; .None },
+        }
+    } else {
+        let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+        (try http.Socket.from_fd(move fd)).ok()
+    }
+    let .Some(sock) = move sock_res else { return .None }
+    defer http.Socket.close(move sock)
+
+    let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) { host.clone() } else { "${host}:${port}" }
+    let wire = std.bytes.Bytes.with_capacity(256)
+    wire.push_str("GET ${path_q} HTTP/1.1\r\nHost: ${host_hdr}\r\nUser-Agent: ${USER_AGENT}\r\nConnection: close\r\n\r\n")
+    let wrote: bool = try { sock.write_all(wire.view_of(), deadline)?; sock.flush(deadline)?; true } catch {
+        std.sys.IoError { .. } => false,
+        err => { let _ = err; false },
+    }
+    if !wrote { return .None }
+
+    let raw = std.bytes.Bytes.with_capacity(16384)
+    let max_bytes: u64 = 128 * 1024 * 1024
+    loop {
+        if raw.len() >= max_bytes { break }
+        let n: u64 = try { sock.read(mut raw, 32768, deadline)? } catch {
+            std.sys.IoError { .. } => 0,
+            err => { let _ = err; 0 },
+        }
+        if n == 0 { break }
+    }
+    let v = raw.view_of()
+    let split_pos: Option<u64> = for i in 0..v.len() {
+        if i + 3 < v.len() && v[i] == 13 && v[i + 1] == 10 && v[i + 2] == 13 && v[i + 3] == 10 {
+            break .Some(i)
+        }
+    } else { .None }
+    let .Some(pos) = split_pos else { return .None }
+    let hdr_bytes: Vec<u8> = Vec.with_capacity(pos)
+    for i in 0..pos { hdr_bytes.push(v[i]) }
+    let hdr_str = (try std.text.from_utf8(hdr_bytes)).ok() ?? ""
+    let hdr_lines = hdr_str.split("\r\n")
+    if hdr_lines.is_empty() { return .None }
+    let sp = hdr_lines[0].split(" ")
+    if sp.len() < 2 { return .None }
+    let status = ((try std.num.parse_u64(sp[1])).ok() ?? 0).to_u16()
+    let loc = ""
+    for li in 1..hdr_lines.len() {
+        if core.split_once(hdr_lines[li], ":") is .Some(pair) {
+            if core.to_ascii_lower(pair.0.trim()) == "location" {
+                loc = pair.1.trim()
+                break
+            }
+        }
+    }
+
+    let body_start = pos + 4
+    let out: Vec<u8> = Vec.with_capacity(v.len() - body_start)
+    for i in body_start..v.len() { out.push(v[i]) }
+    .Some((status, loc, out))
+}
+
+/// Executes one HTTP/HTTPS request, routing strictly through `proxy` (SOCKS5h)
+/// when `proxy.enabled` is true, or directly via `http.Client` otherwise.
+pub fn fetch_simple(
+    proxy: config.ProxyRoute,
+    req: SimpleReq,
+) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
+    if proxy.enabled {
+        return socks5_http_roundtrip(proxy, req)
+    }
+    direct_http_roundtrip(req)
+}
+
+/// Executes a batch of HTTP/HTTPS requests concurrently (both direct AND over
+/// SOCKS5h via scoped worker tasks — 4-5x faster proxied multi-indexer search,
+/// never leaking direct).
+pub fn fetch_simple_batch(
+    proxy: config.ProxyRoute,
+    reqs: [SimpleReq],
+) -> Vec<Reply> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client } {
+    if proxy.enabled {
+        if reqs.is_empty() { return [] }
+        return std.tasks.par_map(reqs, { r => socks5_http_roundtrip(proxy, r) })
+    }
+    let creqs: Vec<http.ClientRequest> = Vec.with_capacity(reqs.len())
+    for r in reqs {
+        creqs.push(to_client_request(r))
+    }
+    let resps = http.Client.execute_all(creqs, if reqs.len() > 8 { 8 } else if reqs.len() == 0 { 1 } else { reqs.len() })
+    let out: Vec<Reply> = Vec.with_capacity(resps.len())
+    for item in move resps {
+        match item {
+            .Err(err) => out.push(Reply { error: http.ClientError.describe(err) }),
+            .Ok(resp) => {
+                let st = resp.status
+                let body = (try resp.text()).ok() ?? ""
+                out.push(Reply { status: st, body })
+            }
+        }
+    }
+    out
+}
+
+priv fn to_client_request(r: SimpleReq) -> http.ClientRequest {
+    let base = if r.method == "POST" {
+        let p = http.ClientRequest.post(r.url)
+        if !r.body.is_empty() { p.with_json_body(r.body) } else { p }
+    } else {
+        http.ClientRequest.get(r.url)
+    }
+    let base = base.with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: 3_000, total_ms: 4_500, idle_ms: 3_000 })
+    let base = (try base.clone().with_header("User-Agent", USER_AGENT)).ok() ?? base
+    let base = if !r.accept.is_empty() {
+        (try base.clone().with_header("Accept", r.accept)).ok() ?? base
+    } else {
+        base
+    }
+    if !r.api_key.is_empty() {
+        (try base.clone().with_header("X-Api-Key", r.api_key)).ok() ?? base
+    } else {
+        base
+    }
+}
+
+priv fn direct_http_roundtrip(r: SimpleReq) -> Reply needs { http.Client } {
+    let creq = to_client_request(r)
+    match (try http.execute_with_redirects(creq, http.RedirectConfig {})) {
+        .Err(err) => Reply { error: http.ClientError.describe(err) },
+        .Ok(resp) => {
+            let st = resp.status
+            let body = (try resp.text()).ok() ?? ""
+            Reply { status: st, body }
+        }
+    }
+}
+
+/// Dials `proxy.host:proxy.port`, completes RFC 1928 (+ optional RFC 1929 auth)
+/// and remote-DNS `CONNECT` (`ATYP=0x03`, zero local DNS leaks), upgrades to
+/// TLS 1.3 via `tls.io` for `https://`, and runs an HTTP/1.1 exchange.
+pub fn socks5_http_roundtrip(
+    proxy: config.ProxyRoute,
+    req: SimpleReq,
+) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some((is_tls, host, port, path_q)) = parse_http_url_parts(req.url) else {
+        return Reply { error: "invalid URL" }
+    }
+    if host.len() == 0 || host.len() > 255 {
+        return Reply { error: "invalid target host" }
+    }
+
+    // Resolve ONLY the SOCKS5 proxy host (never the target hostname!).
+    let .Some(proxy_addr) = resolve_proxy_addr(proxy.host, proxy.port) else {
+        return Reply { error: "SOCKS5 proxy host unreachable" }
+    }
+    let fd = match (try std.sys.Net.connect(proxy_addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))) {
+        .Ok(f) => f,
+        .Err(_) => return Reply { error: "SOCKS5 proxy connection refused" },
+    }
+
+    if !socks5_handshake(fd, proxy, host, port) {
+        std.sys.Net.close_quiet(move fd)
+        return Reply { error: "SOCKS5 handshake or CONNECT failed" }
+    }
+
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+
+    let sock_res: Result<http.Socket, str> = if is_tls {
+        let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+        let roots = match (try tls.TrustStore.system()) {
+            .Ok(r) => r,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                return Reply { error: "failed to load system TLS roots" }
+            }
+        }
+        let sni = match (try tls.ServerName.parse(host)) {
+            .Ok(s) => s,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move fd)
+                return Reply { error: "invalid TLS server name" }
+            }
+        }
+        let seed: [u8; 32] = [0u8; 32]
+        if (try std.sys.Random.bytes(32)).ok() is .Some(rb) {
+            for idx in 0..32u64 {
+                if idx < rb.len() { seed[idx] = rb[idx] }
+            }
+        }
+        let tcfg = tls.ClientConfig {
+            server_name: sni,
+            roots,
+            alpn: ["http/1.1"],
+        }
+        let wall = std.time.Timestamp { ns: std.time.wall_ns() }
+        let hs = tls.io.Handshake.client_manual(tcfg, move fd, seed, wall)
+        let hs_opt: Option<http.Socket> = try { .Some(http.Socket.handshake(move hs, deadline)?) } catch {
+            std.sys.IoError { .. } => .None,
+            err => { let _ = err; .None },
+        }
+        match move hs_opt {
+            .Some(s) => .Ok(s),
+            .None => .Err("TLS handshake over SOCKS5 failed"),
+        }
+    } else {
+        let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+        try { .Ok(http.Socket.from_fd(move fd)?) } catch {
+            std.sys.IoError { .. } => .Err("failed to wrap SOCKS5 socket"),
+        }
+    }
+
+    let sock = match move sock_res {
+        .Ok(s) => s,
+        .Err(msg) => return Reply { error: msg },
+    }
+    defer http.Socket.close(move sock)
+
+    let host_hdr = if (is_tls && port == 443) || (!is_tls && port == 80) {
+        host.clone()
+    } else {
+        "${host}:${port}"
+    }
+    let wire = std.bytes.Bytes.with_capacity(512 + req.body.len())
+    wire.push_str("${req.method} ${path_q} HTTP/1.1\r\n")
+    wire.push_str("Host: ${host_hdr}\r\n")
+    wire.push_str("User-Agent: ${USER_AGENT}\r\n")
+    wire.push_str("Connection: close\r\n")
+    if !req.accept.is_empty() { wire.push_str("Accept: ${req.accept}\r\n") }
+    if !req.api_key.is_empty() { wire.push_str("X-Api-Key: ${req.api_key}\r\n") }
+    if !req.body.is_empty() {
+        let ct = if req.content_type.is_empty() { "application/json" } else { req.content_type }
+        wire.push_str("Content-Type: ${ct}\r\n")
+        wire.push_str("Content-Length: ${req.body.len()}\r\n")
+    }
+    wire.push_str("\r\n")
+    if !req.body.is_empty() { wire.push_str(req.body) }
+
+    let wrote_ok: bool = try {
+        sock.write_all(wire.view_of(), deadline)?
+        sock.flush(deadline)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        err => { let _ = err; false },
+    }
+    if !wrote_ok {
+        return Reply { error: "SOCKS5 HTTP write failed" }
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(8192)
+    let max_bytes: u64 = 8 * 1024 * 1024
+    loop {
+        if raw.len() >= max_bytes { break }
+        let n: u64 = try { sock.read(mut raw, 32768, deadline)? } catch {
+            std.sys.IoError { .. } => 0,
+            err => { let _ = err; 0 },
+        }
+        if n == 0 { break }
+    }
+    let text = (try raw.to_str()).ok() ?? ""
+    parse_raw_http1_response(text)
+}
+
+/// Performs RFC 1928 greeting (+ RFC 1929 username/password auth) + remote-DNS
+/// `CONNECT` (`ATYP=0x03`) over blocking TCP `fd`.
+pub fn socks5_handshake(
+    fd: std.os.Fd,
+    proxy: config.ProxyRoute,
+    target_host: str,
+    target_port: u16,
+) -> bool needs { std.sys.Net } {
+    let greet = std.bytes.Bytes.with_capacity(4)
+    greet.push_byte(5)
+    if proxy.has_credentials {
+        greet.push_byte(2)
+        greet.push_byte(0) // NO AUTH
+        greet.push_byte(2) // USERNAME/PASSWORD
+    } else {
+        greet.push_byte(1)
+        greet.push_byte(0) // NO AUTH
+    }
+    if (try std.sys.Net.send(fd, greet.view_of())).is_err() { return false }
+
+    let mreply = read_exact_bytes(fd, 2)
+    if mreply.len() != 2 || mreply[0] != 5 { return false }
+    let chosen = mreply[1]
+    if chosen == 255 { return false }
+
+    if chosen == 2 {
+        if !proxy.has_credentials { return false }
+        let auth = std.bytes.Bytes.with_capacity(3 + proxy.username.len() + proxy.password.len())
+        auth.push_byte(1) // RFC 1929 subnegotiation version
+        auth.push_byte(proxy.username.len().to_u8())
+        auth.push_str(proxy.username)
+        auth.push_byte(proxy.password.len().to_u8())
+        auth.push_str(proxy.password)
+        if (try std.sys.Net.send(fd, auth.view_of())).is_err() { return false }
+        let areply = read_exact_bytes(fd, 2)
+        if areply.len() != 2 || areply[1] != 0 { return false }
+    } else if chosen != 0 {
+        return false
+    }
+
+    // CONNECT with ATYP=0x03 (domain name resolved remotely by SOCKS5 proxy — zero DNS leak!)
+    let creq = std.bytes.Bytes.with_capacity(7 + target_host.len())
+    creq.push_byte(5)
+    creq.push_byte(1) // CMD = CONNECT
+    creq.push_byte(0) // RSV
+    creq.push_byte(3) // ATYP = DOMAINNAME
+    creq.push_byte(target_host.len().to_u8())
+    creq.push_str(target_host)
+    creq.push_byte(((target_port >> 8) & 255).to_u8())
+    creq.push_byte((target_port & 255).to_u8())
+    if (try std.sys.Net.send(fd, creq.view_of())).is_err() { return false }
+
+    let head = read_exact_bytes(fd, 4)
+    if head.len() != 4 || head[0] != 5 || head[1] != 0 { return false }
+    let atyp = head[3]
+    let tail_len: u64 = match atyp {
+        1 => 4 + 2,  // IPv4 + port
+        4 => 16 + 2, // IPv6 + port
+        3 => {
+            let lb = read_exact_bytes(fd, 1)
+            if lb.len() != 1 { return false }
+            lb[0].to_u64() + 2
+        }
+        _ => return false,
+    }
+    let tail = read_exact_bytes(fd, tail_len)
+    tail.len() == tail_len
+}
+
+priv fn read_exact_bytes(fd: std.os.Fd, want: u64) -> Vec<u8> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let rem = want - buf.len()
+        let n = (try std.sys.Net.recv_upto(fd, mut buf, rem)).ok() ?? 0
+        if n == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn resolve_proxy_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { http.HostLookup } {
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port))
+    }
+    if (try std.sys.Ipv4Addr.parse(host)).ok() is .Some(ip4) {
+        return .Some(std.sys.SocketAddr.v4(ip4, port))
+    }
+    if (try http.HostLookup.resolve(host)).ok() is .Some(ips) {
+        for ip in ips {
+            if (try std.sys.Ipv4Addr.parse(ip)).ok() is .Some(v4) {
+                return .Some(std.sys.SocketAddr.v4(v4, port))
+            }
+        }
+    }
+    .None
+}
+
+/// Parses `http(s)://host[:port][/path[?query]]` into `(is_tls, host, port, path_and_query)`.
+pub fn parse_http_url_parts(raw: str) -> Option<(bool, str, u16, str)> {
+    let s = raw.trim()
+    let (is_tls, rest) = if s.starts_with("https://") {
+        (true, s[8..s.len()].clone())
+    } else if s.starts_with("http://") {
+        (false, s[7..s.len()].clone())
+    } else {
+        return .None
+    }
+    let (authority, path_q) = match core.split_once(rest, "/") {
+        .Some((a, p)) => (a, "/${p}"),
+        .None => (rest, "/"),
+    }
+    if authority.is_empty() { return .None }
+    let default_port: u16 = if is_tls { 443 } else { 80 }
+    let (host, port) = match core.rsplit_once(authority, ":") {
+        .Some((h, p_str)) if !authority.contains("]") => {
+            match (try std.num.parse_u64(p_str)).ok() {
+                .Some(n) if n >= 1 && n <= 65535 => (h, n.to_u16()),
+                _ => return .None,
+            }
+        }
+        _ => (authority, default_port),
+    }
+    .Some((is_tls, host, port, path_q))
+}
+
+/// Parses a raw HTTP/1.1 response (handling both Content-Length and chunked transfer encoding).
+pub fn parse_raw_http1_response(raw: str) -> Reply {
+    let .Some((head, body_raw)) = core.split_once(raw, "\r\n\r\n") else {
+        return Reply { error: "malformed HTTP response" }
+    }
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return Reply { error: "empty HTTP response" } }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return Reply { error: "malformed HTTP status line" } }
+    let status = match (try std.num.parse_u64(parts[1])).ok() {
+        .Some(n) => n.to_u16(),
+        .None => return Reply { error: "invalid HTTP status code" },
+    }
+    let is_chunked = false
+    for i in 1..lines.len() {
+        let low = core.to_ascii_lower(lines[i])
+        if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+            is_chunked = true
+        }
+    }
+    let body = if is_chunked { decode_chunked_body(body_raw) } else { body_raw }
+    Reply { status, body }
+}
+
+priv fn decode_chunked_body(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    let n = raw.len()
+    while pos < n {
+        let crlf = (try raw.find_from("\r\n", pos)).ok() ?? n
+        if crlf >= n { break }
+        let sz_line = raw[pos..crlf].trim()
+        let hex_only = match core.split_once(sz_line, ";") {
+            .Some((h, _)) => h.trim(),
+            .None => sz_line,
+        }
+        let chunk_len = parse_hex_u64(hex_only)
+        pos = crlf + 2
+        if chunk_len == 0 { break }
+        let end = if pos + chunk_len <= n { pos + chunk_len } else { n }
+        out.push_str(raw[pos..end])
+        pos = end
+        if pos + 2 <= n && raw[pos..(pos + 2)] == "\r\n" { pos += 2 }
+    }
+    (try out.to_str()).ok() ?? raw.clone()
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10).to_u64()
+        } else {
+            break
+        }
+        acc = acc * 16 + d
+    }
+    acc
+}

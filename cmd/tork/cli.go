@@ -35,7 +35,7 @@ import (
 // buildDaemonAPI wires the running background session's engine and state to
 // api.sock so CLI commands (status --json, add, pause, resume, limits, play)
 // seamlessly share the single active engine without lock collisions.
-func buildDaemonAPI(cfg *config.Config, eng *engine.Engine, st *state.State) (session.APIHandlers, func()) {
+func buildDaemonAPI(cfg *config.Config, eng *engine.Engine, st *state.State) (session.APIHandlers, func(), func() bool) {
 	type activePlayState struct {
 		id         string
 		phase      string // finding_files, reading_video, buffering, ready, error
@@ -649,7 +649,13 @@ func buildDaemonAPI(cfg *config.Config, eng *engine.Engine, st *state.State) (se
 		return session.APIWebResponse{URL: srv.URL(), Token: srv.Token(), LAN: req.LAN}, nil
 	}
 
-	return handlers, closeStream
+	isPlaying := func() bool {
+		streamMu.Lock()
+		defer streamMu.Unlock()
+		return curPlay != nil && curPlay.phase != "error"
+	}
+
+	return handlers, closeStream, isPlaying
 }
 
 // runSearchCLI performs a fast multi-indexer search directly from the CLI.

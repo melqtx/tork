@@ -1,0 +1,100 @@
+/// Watch-folder scanner and RSS auto-downloader rule matcher.
+/// Mirrors internal/automation/automation.go.
+namespace daemon
+
+@derive(Eq, Show)
+pub struct QueuedTarget {
+    pub target: str
+    pub title: str
+    pub category: str
+}
+
+/// Scans `dir` for `.torrent` and `.magnet` files, renames processed files to
+/// `<file>.added`, and returns newly discovered targets to queue.
+pub fn scan_watch_dir(dir: str) -> Vec<QueuedTarget> needs { std.sys.Fs } {
+    let out: Vec<QueuedTarget> = []
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for ent in entries {
+        let name = ent.name.clone()
+        let low = core.to_ascii_lower(name)
+        let full = std.path.join(dir, name)
+        if low.ends_with(".torrent") {
+            let dest = "${full}.added"
+            if (try std.sys.Fs.rename(full, dest)).is_ok() {
+                out.push(QueuedTarget {
+                    target: dest,
+                    title: strip_ext(name),
+                    category: "",
+                })
+            }
+        } else if low.ends_with(".magnet") {
+            if (try std.sys.Fs.read_text(full)).ok() is .Some(raw) {
+                let magnet = raw.trim()
+                if !magnet.is_empty() {
+                    let dest = "${full}.added"
+                    if (try std.sys.Fs.rename(full, dest)).is_ok() {
+                        out.push(QueuedTarget {
+                            target: magnet,
+                            title: strip_ext(name),
+                            category: "",
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Matches RSS feed items against case-insensitive include/exclude filters,
+/// skipping any item whose key is already in `seen` (and inserting matched keys).
+pub fn match_rss_items(
+    items: [fetch.FeedItem],
+    include_terms: [str],
+    exclude_terms: [str],
+    category: str,
+    mut seen: Set<str>,
+) -> Vec<QueuedTarget> {
+    let out: Vec<QueuedTarget> = []
+    for it in items {
+        let key = if !it.guid.is_empty() {
+            it.guid.clone()
+        } else if !it.info_hash.is_empty() {
+            it.info_hash.clone()
+        } else {
+            it.title.clone()
+        }
+        if seen.contains(key) { continue }
+
+        let target = if !it.magnet.is_empty() { it.magnet.clone() } else { it.link.clone() }
+        if target.is_empty() { continue }
+
+        let low = core.to_ascii_lower(it.title)
+        let ok_inc = for term in include_terms {
+            let t = core.to_ascii_lower(term.trim())
+            if !t.is_empty() && !low.contains(t) { break false }
+        } else { true }
+        if !ok_inc { continue }
+
+        let hit_exc = for term in exclude_terms {
+            let t = core.to_ascii_lower(term.trim())
+            if !t.is_empty() && low.contains(t) { break true }
+        } else { false }
+        if hit_exc { continue }
+
+        let _ = seen.insert(move key)
+        out.push(QueuedTarget {
+            target,
+            title: it.title.clone(),
+            category: category.clone(),
+        })
+    }
+    out
+}
+
+priv fn strip_ext(name: str) -> str {
+    match core.rsplit_once(name, ".") {
+        .Some((stem, _)) => stem,
+        .None => name.clone(),
+    }
+}

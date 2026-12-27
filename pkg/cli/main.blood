@@ -1,0 +1,2208 @@
+/// tork native Blood CLI entry point (`tork-blood`).
+namespace cli
+
+pub const VERSION: str = "0.7.0"
+
+const LIVE_FETCH_CFG: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    std.sys.Process.ignore_sigpipe()
+    let raw_args = std.os.args()
+    let args: Vec<str> = Vec.with_capacity(raw_args.len())
+    let ai: u64 = 0
+    while ai < raw_args.len() {
+        let a = raw_args[ai]
+        if a == "--config-dir" && ai + 1 < raw_args.len() {
+            ai += 2
+        } else if a.starts_with("--config-dir=") {
+            ai += 1
+        } else {
+            args.push(a.clone())
+            ai += 1
+        }
+    }
+    if args.is_empty() {
+        return provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_tui()
+        }
+    }
+    match args[0] {
+        "-v" | "--version" | "version" => {
+            println("tork $VERSION")
+            0
+        }
+        "-h" | "--help" | "help" => {
+            print_help()
+            0
+        }
+        "tui" => provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_tui()
+        },
+        "search" => provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_search(args[1..args.len()])
+        },
+        "sources" => provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_sources(args[1..args.len()])
+        },
+        "autopilot" => provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_autopilot(args[1..args.len()])
+        },
+        "download" | "dl" => provide { std.tasks.PoolTasks, btorrent.device.System, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_download(args[1..args.len()], false)
+        },
+        "add" => provide { std.tasks.PoolTasks, btorrent.device.System, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_download(args[1..args.len()], true)
+        },
+        "play" | "stream" => provide { std.tasks.PoolTasks, btorrent.device.System, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_play(args[1..args.len()])
+        },
+        "daemon" => provide { std.tasks.PoolTasks, btorrent.device.System, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_daemon()
+        },
+        "status" => run_status(args[1..args.len()]),
+        "peers" => run_peers(args[1..args.len()]),
+        "files" => run_files(args[1..args.len()]),
+        "pause" => run_pause(args[1..args.len()]),
+        "resume" => run_resume(args[1..args.len()]),
+        "rm" | "remove" => run_rm(args[1..args.len()]),
+        "verify" | "recheck" => run_verify(args[1..args.len()]),
+        "open" => run_open(args[1..args.len()]),
+        "config" => run_config(args[1..args.len()]),
+        "proxy" => run_proxy(args[1..args.len()]),
+        "service" => run_service(args[1..args.len()]),
+        "cast" => run_cast(args[1..args.len()]),
+        "install-handler" => run_install_handler(),
+        "stop" => run_stop(),
+        "limits" => run_limits(args[1..args.len()]),
+        "share" => provide { std.tasks.PoolTasks, btorrent.device.System } {
+            run_share(args[1..args.len()])
+        },
+        "web" => provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_web(args[1..args.len()])
+        },
+        "watch" => run_watch(args[1..args.len()]),
+        "doctor" => provide { http.DnsLookup } {
+            run_doctor(args[1..args.len()])
+        },
+        "update" => provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+            run_update(args[1..args.len()])
+        },
+        cmd => {
+            // Support direct intake matching README (`tork 'magnet:?...'`, `tork ./a.torrent`, `tork -d DIR <target>`).
+            let classified = core.classify_input(cmd)
+            if cmd == "-d" || cmd == "--download-dir" || classified.kind != .Query || (std.sys.Fs.exists(cmd) ?? false) {
+                return provide { std.tasks.PoolTasks, btorrent.device.System, http.DnsLookup, http.ClientFetch(LIVE_FETCH_CFG) } {
+                    run_download(args, false)
+                }
+            }
+            std.sys.Stdio.eprintln("tork: unknown command '$cmd' (try `tork --help`)")
+            2
+        }
+    }
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))).ok()
+}
+
+priv fn default_config_dir() -> str needs { std.sys.Env } {
+    let argv = std.os.args()
+    let i: u64 = 0
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--config-dir" && i + 1 < argv.len() {
+            let v = argv[i + 1].trim()
+            if !v.is_empty() { return v }
+        } else if a.starts_with("--config-dir=") {
+            let v = a[13..a.len()].trim()
+            if !v.is_empty() { return v }
+        }
+        i += 1
+    }
+    if std.sys.Env.var("TORK_DIR") is .Some(override_dir) {
+        if !override_dir.trim().is_empty() { return override_dir.trim() }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".tork")
+}
+
+priv fn validate_proxy_or_report(cfg: config.Config) -> bool needs { std.sys.Stdio } {
+    try {
+        let _ = cfg.proxy_route()?
+        true
+    } catch {
+        config.ProxyError { message } => {
+            std.sys.Stdio.eprintln("tork: invalid proxy.socks5 configuration: ${message}")
+            false
+        }
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    println("""
+tork $VERSION
+
+Usage:
+  tork                                      launch interactive TUI
+  tork <magnet | infohash | .torrent>       download directly
+  tork search [-n N] [--fresh] [--json] <q> search across enabled + BYO sources
+  tork sources [add <url> --key K | ...]    list or import Prowlarr/Jackett/Torznab/RSS
+  tork autopilot [--dry-run] [-n N] <q>     pick best releases automatically
+  tork play [--player P] <query|magnet>     stream video while downloading
+  tork add <target>                         queue into background daemon
+  tork download [-d DIR] <target>           download to DIR (or active daemon)
+
+Session & Inspection:
+  tork daemon                               run persistent background session
+  tork status [--json]                      show active transfers
+  tork peers                                show connected peers and piece bars
+  tork files <hash> [--skip I] [--only I]   list or select individual files
+  tork pause <hash | all>                   pause one or all transfers
+  tork resume <hash | all>                  resume one or all transfers
+  tork verify <hash | all>                  force piece recheck
+  tork rm <hash | all> [--delete-files]     remove transfer (and optional data)
+  tork open [hash]                          reveal download folder
+  tork limits [--down RATE] [--up RATE]     set live speed caps
+  tork stop                                 save fastresume and stop daemon
+
+Standalone Setup & Tools:
+  tork config [list|get K|set K V|path]     inspect or update ~/.tork/config.yaml
+  tork proxy [status|tor|set URL|off]       configure strict fail-closed SOCKS5h proxy
+  tork service [install|uninstall|status]   install macOS LaunchAgent / Linux systemd
+  tork share <file> [--tracker U] [--private] [--no-seed] [-o OUT]
+  tork cast <file> [--device NAME]          stream local media to a DLNA TV
+  tork web [--port PORT] [--lan] [--no-open] start Web UI, QR, and qBittorrent v2 API
+  tork watch [DIR]                          ingest .torrent / .magnet files
+  tork install-handler                      register tork as OS magnet: handler
+  tork doctor [--proxy-check]               check config, state, proxy, ffmpeg, players
+  tork update [--check|--version V|--rollback|--mode auto|notify|off]
+  tork --config-dir DIR <command>           run against an isolated config directory
+  tork --version
+""")
+}
+
+// --- interactive TUI ---
+
+priv fn run_tui() -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, http.Client } {
+    let cfg = config.load_read_only(default_config_dir())
+    if !validate_proxy_or_report(cfg) { return 1 }
+    let st = (try config.State.load(cfg.state_path())).ok() ?? config.State.new()
+    let app = tui.App.new(VERSION, move cfg, move st)
+    app.run()
+    0
+}
+
+// --- search (parallel mirror wave + SWR disk cache) ---
+
+@derive(std.Json)
+struct SearchRowJson {
+    title: str
+    info_hash: str
+    magnet: str
+    size: u64
+    seeders: i64
+    leechers: i64
+    provider: str
+    score: f64
+}
+
+priv fn run_search(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, http.Client } {
+    let limit: u64 = 15
+    let as_json = false
+    let fresh = false
+    let terms: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--fresh" {
+            fresh = true
+            i += 1
+        } else if (a == "-n" || a == "--limit") && i + 1 < args.len() {
+            if (try std.num.parse_u64(args[i + 1])).ok() is .Some(n) {
+                limit = n
+            }
+            i += 2
+        } else {
+            terms.push(a.clone())
+            i += 1
+        }
+    }
+
+    let query = std.text.join(terms, " ").trim()
+    if query.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork search [-n N] [--fresh] [--json] <query>")
+        return 2
+    }
+
+    let cfg = config.load_read_only(default_config_dir())
+    if !validate_proxy_or_report(cfg) { return 1 }
+    let summary = fetch.search_configured_cached(cfg, query, fresh)
+
+    let count = if summary.results.len() < limit { summary.results.len() } else { limit }
+    if as_json {
+        let rows: Vec<SearchRowJson> = Vec.with_capacity(count)
+        for idx in 0..count {
+            let item = summary.results[idx]
+            rows.push(SearchRowJson {
+                title: item.result.title.clone(),
+                info_hash: item.result.info_hash.clone(),
+                magnet: item.result.magnet.clone(),
+                size: item.result.size,
+                seeders: item.result.seeders,
+                leechers: item.result.leechers,
+                provider: item.result.provider.clone(),
+                score: item.score,
+            })
+        }
+        let encoded = std.json.encode(rows)
+        let pretty = (try std.json.format_pretty(encoded)).ok() ?? encoded
+        println(pretty)
+        return 0
+    }
+
+    for o in summary.outcomes {
+        if o.error.is_empty() {
+            std.sys.Stdio.eprintln("  [ok]   ${o.provider}: ${o.count} hits")
+        } else {
+            std.sys.Stdio.eprintln("  [warn] ${o.provider}: ${o.error}")
+        }
+    }
+
+    if count == 0 {
+        println("No results found for '$query'.")
+        return 0
+    }
+
+    println("")
+    for idx in 0..count {
+        let s = summary.results[idx]
+        let size_s = core.format_bytes(s.result.size)
+        let res_s = s.tags.resolution.label()
+        let src_s = s.tags.source.label()
+        let badge = if !res_s.is_empty() && !src_s.is_empty() {
+            "[$res_s $src_s]"
+        } else if !res_s.is_empty() {
+            "[$res_s]"
+        } else {
+            ""
+        }
+        println("${idx + 1}. ${s.result.title}")
+        println("   ${s.result.provider} · ${s.result.seeders} seeds · ${size_s} ${badge}")
+        println("   ${s.result.magnet}")
+    }
+    0
+}
+
+// --- autopilot ---
+
+priv fn run_autopilot(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, http.Client } {
+    let dry_run = false
+    let max_n: u64 = 3
+    let min_seeds: i64 = 5
+    let terms: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else if a == "-n" && i + 1 < args.len() {
+            if (try std.num.parse_u64(args[i + 1])).ok() is .Some(n) { max_n = n }
+            i += 2
+        } else if a == "--min-seeders" && i + 1 < args.len() {
+            if (try std.num.parse_i64(args[i + 1])).ok() is .Some(n) { min_seeds = n }
+            i += 2
+        } else {
+            terms.push(a.clone())
+            i += 1
+        }
+    }
+
+    let raw_query = std.text.join(terms, " ").trim()
+    if raw_query.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork autopilot [--dry-run] [-n N] [--min-seeders M] <query>")
+        return 2
+    }
+
+    let intent = search.parse_intent(raw_query)
+    intent.max_downloads = max_n
+    intent.min_seeders = min_seeds
+
+    let cfg = config.load_read_only(default_config_dir())
+    if !validate_proxy_or_report(cfg) { return 1 }
+    let summary = fetch.search_configured_cached(cfg, intent.query, false)
+    let picks = search.select_picks(intent, move summary.results)
+    if picks.is_empty() {
+        println("Autopilot found no qualifying releases for \"${raw_query}\".")
+        return 0
+    }
+
+    println("Autopilot plan (${picks.len()} pick(s)) for \"${raw_query}\":")
+    let st = (try config.State.load(cfg.state_path())).ok() ?? config.State.new()
+    for idx in 0..picks.len() {
+        let p = picks[idx]
+        println("  ${idx + 1}. ${p.item.result.title}")
+        println("     why: ${p.reason} · source: ${p.item.result.provider}")
+        if !dry_run {
+            st.upsert(config.StateEntry {
+                magnet: p.item.result.magnet.clone(),
+                name: p.item.result.title.clone(),
+                category: p.item.result.category.clone(),
+                download_dir: cfg.download_dir.clone(),
+                length: p.item.result.size.to_i64(),
+            })
+        }
+    }
+    if dry_run {
+        println("(dry-run: nothing queued)")
+    } else {
+        let _ = (try st.save(cfg.state_path())).ok()
+        println("Queued ${picks.len()} release(s) into ${cfg.state_path()}")
+    }
+    0
+}
+
+// --- persistent single-engine daemon (blood.sock + btorrent) ---
+
+struct TrackedItem {
+    id: btorrent.TorrentId
+    magnet: str
+    save_path: str
+    category: str = ""
+    meta_saved: bool = false
+    completed_fired: bool = false
+    heatmap: engine.PieceHeatmapCache = engine.PieceHeatmapCache {}
+    zero_peer_since_ns: u64 = 0
+    last_rescue_ns: u64 = 0
+}
+
+struct StatusCache {
+    ready: bool = false
+    lite_json: str = ""
+    full_json: str = ""
+    updated_ns: u64 = 0
+}
+
+linear struct ActorCmd {
+    req: daemon.IpcRequest
+    reply: std.sync.Sink<daemon.IpcResponse>
+}
+
+priv fn build_engine_config(cfg: config.Config, dl_dir: str) -> engine.Config {
+    let eng_cfg = engine.Config {
+        download_dir: dl_dir.clone(),
+        listen_interfaces: if !cfg.listen_interfaces.trim().is_empty() { cfg.listen_interfaces.trim() } else { "0.0.0.0:0,[::]:0" },
+        seed_after_complete: cfg.seed_after_complete,
+        max_connections: cfg.max_connections,
+        outgoing_interfaces: cfg.torrent_interface.clone(),
+    }
+    if !cfg.proxy_socks5.is_empty() {
+        match (try config.parse_proxy(cfg.proxy_socks5)).ok() {
+            .Some(pr) if pr.enabled => {
+                eng_cfg.strict_proxy = true
+                eng_cfg.proxy_host = pr.host
+                eng_cfg.proxy_port = pr.port.to_i64()
+                eng_cfg.proxy_user = pr.username
+                eng_cfg.proxy_pass = pr.password
+            }
+            _ => (),
+        }
+    }
+    eng_cfg
+}
+
+priv fn run_daemon() -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, http.HostLookup, http.Client } {
+    let cfg = config.load_read_only(default_config_dir())
+    if !validate_proxy_or_report(cfg) { return 1 }
+    let _ = (try std.sys.Fs.make_dir_all(cfg.download_dir)).ok()
+    let sock_path = daemon.ipc_socket_path(cfg.dir)
+    // Singleton guard: never clobber an already-running daemon socket!
+    if daemon.ipc_call(sock_path, daemon.IpcRequest { op: "status" }) is .Some(live) {
+        if live.ok {
+            println("tork daemon already running (PID ${live.pid})")
+            return 0
+        }
+    }
+    // Seamless v0.6.x Go -> v0.7.0 Blood upgrade: gracefully stop any running legacy Go session
+    // on session/ui.sock so both engines never collide on the same download directory.
+    if daemon.stop_legacy_go_daemon(cfg.dir) {
+        std.sys.Stdio.eprintln("tork daemon: stopped legacy v0.6.x Go session before starting Blood engine")
+    }
+    if (try std.path.parent(sock_path)).ok() is .Some(p) {
+        let _ = (try std.sys.Fs.make_dir_all(p)).ok()
+    }
+    let _ = (try std.sys.Fs.remove(sock_path)).ok()
+
+    let eng_cfg = build_engine_config(cfg, cfg.download_dir)
+    // Load persisted DHT routing table so restarts find peers in <1s even if trackers throttle.
+    eng_cfg.session_state = engine.load_session_state(cfg.dir)
+    try { run_daemon_live(cfg, sock_path, move eng_cfg)? } catch {
+        btorrent.Error { message, .. } => { std.sys.Stdio.eprintln("tork daemon: $message"); return 1 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("tork daemon: failed to listen on $sock_path"); return 1 },
+    }
+    0
+}
+
+const IPC_WORKERS: u64 = 4
+
+priv fn ipc_acceptor_loop(
+    listener: std.os.Fd,
+    conn_tx: std.sync.Sink<std.os.Fd>,
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Unix, std.sys.Net } {
+    loop {
+        if stopping.with({ a => a.load(.Acquire) }) { break }
+        let conn = try { std.sys.Unix.accept(listener)? } catch { std.sys.IoError { .. } => break }
+        if stopping.with({ a => a.load(.Acquire) }) {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        match conn_tx.try_send(move conn) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+    }
+}
+
+priv fn ipc_worker_loop(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    cmd_tx: std.sync.Sink<ActorCmd>,
+    waker: btorrent.Waker,
+    cache: std.sync.Shared<std.sync.Mutex<StatusCache>>,
+    last_read_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let conn = try { conn_ch.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        handle_ipc_conn(move conn, cmd_tx, waker, cache, last_read_ns, stopping)
+    }
+}
+
+priv fn handle_ipc_conn(
+    move conn: std.os.Fd,
+    cmd_tx: std.sync.Sink<ActorCmd>,
+    waker: btorrent.Waker,
+    cache: std.sync.Shared<std.sync.Mutex<StatusCache>>,
+    last_read_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move conn)
+    let .Some(req) = daemon.ipc_read_request(conn) else { return }
+
+    // Ultra-fast demand-driven lock-free read path: serve pre-serialized status JSON
+    // straight from memory in ~25us without waking btorrent.Session!
+    if req.op == "status" && (req.target.is_empty() || req.target == "lite") {
+        let now = std.sys.Clock.now()
+        last_read_ns.with({ a => a.store(now, .Release) })
+        let is_lite = req.target == "lite"
+        let cached: Option<str> = std.sync.Shared.with_mutex(cache, { c =>
+            if c.ready && now >= c.updated_ns && (now - c.updated_ns) < 400_000_000 {
+                let s = if is_lite { c.lite_json.clone() } else { c.full_json.clone() }
+                if !s.is_empty() { Option.Some(s) } else { Option.None }
+            } else {
+                Option.None
+            }
+        })
+        if cached is .Some(raw_json) {
+            let _ = daemon.ipc_write_raw_json(conn, raw_json)
+            return
+        }
+    }
+
+    // Mutation or live-query path: dispatch to Engine Actor via Channel + Session.waker().
+    let is_stop = req.op == "stop"
+    let reply_ch = std.sync.Channel.new<daemon.IpcResponse>(1)
+    let reply_tx = reply_ch.sink()
+    let sent = match cmd_tx.send(ActorCmd { req, reply: move reply_tx }) {
+        .Ok(_) => true,
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            let ActorCmd { reply, .. } = move item
+            std.sync.Sink.release(move reply)
+            false
+        }
+    }
+    if !sent {
+        std.sync.Channel.release(move reply_ch)
+        let _ = daemon.ipc_write_response(conn, daemon.IpcResponse { ok: false, message: "daemon shutting down" })
+        return
+    }
+    waker.wake()
+    let resp = match reply_ch.recv_timeout(5_000_000_000) {
+        .Ok(r) => move r,
+        .Err(_) => daemon.IpcResponse { ok: false, message: "daemon request timed out" },
+    }
+    std.sync.Channel.release(move reply_ch)
+    if is_stop {
+        stopping.with({ a => a.store(true, .Release) })
+    }
+    let _ = daemon.ipc_write_response(conn, resp)
+}
+
+priv fn build_status_response(
+    eng: engine.Engine,
+    tracked: [TrackedItem],
+    lite_mode: bool,
+    peers_only_hash: str,
+) -> daemon.IpcResponse needs { std.sys.Process } {
+    let transfers: Vec<daemon.IpcTransfer> = Vec.with_capacity(tracked.len())
+    for it in tracked {
+        let bar_opt: Option<Vec<u8>> = .None
+        if (try eng.snapshot_cached(it.id, move bar_opt)).ok() is .Some(snap) {
+            let st_name = match snap.state {
+                .FetchingMeta => "fetching",
+                .Checking => "checking",
+                .Downloading => "downloading",
+                .Seeding => "seeding",
+                .Done => "done",
+                .Paused => "paused",
+            }
+            let ipc_peers: Vec<daemon.IpcPeer> = []
+            let include_peers = if lite_mode {
+                false
+            } else if !peers_only_hash.is_empty() {
+                core.to_ascii_lower(snap.info_hash).starts_with(peers_only_hash)
+            } else {
+                true
+            }
+            if include_peers {
+                let live_peers = (try eng.peers(it.id)).ok() ?? []
+                for p in move live_peers {
+                    ipc_peers.push(daemon.IpcPeer {
+                        address: p.address,
+                        client: p.client,
+                        download_rate: p.download_rate,
+                        upload_rate: p.upload_rate,
+                        seed: p.seed,
+                        encrypted: p.encrypted,
+                        choked: p.choked,
+                    })
+                }
+            }
+            let tr_err = ""
+            if snap.peers == 0 && (snap.state is .FetchingMeta | .Downloading) {
+                let trs = (try eng.trackers(it.id)).ok() ?? []
+                for tr in trs {
+                    if !tr.message.is_empty() {
+                        tr_err = tr.message.clone()
+                        break
+                    }
+                }
+            }
+            transfers.push(daemon.IpcTransfer {
+                info_hash: snap.info_hash,
+                name: snap.name,
+                magnet: it.magnet.clone(),
+                state: st_name,
+                progress_ppm: snap.progress_ppm,
+                total_done: snap.total_done,
+                total_wanted: snap.total_wanted,
+                download_rate: snap.download_rate,
+                upload_rate: snap.upload_rate,
+                peers: snap.peers,
+                seeds: snap.seeds,
+                paused: snap.paused,
+                save_path: it.save_path.clone(),
+                category: it.category.clone(),
+                tracker_error: tr_err,
+                piece_bar: snap.piece_bar,
+                peers_list: move ipc_peers,
+            })
+        }
+    }
+    daemon.IpcResponse {
+        ok: true,
+        message: "running",
+        pid: std.sys.Process.pid(),
+        version: VERSION,
+        dht_nodes: eng.dht_nodes(),
+        down_limit: eng.config.download_rate_limit,
+        up_limit: eng.config.upload_rate_limit,
+        transfers: move transfers,
+    }
+}
+
+priv fn refresh_status_cache(
+    eng: engine.Engine,
+    tracked: [TrackedItem],
+    cache: std.sync.Shared<std.sync.Mutex<StatusCache>>,
+    now_ns: u64,
+) needs { std.sys.Process } {
+    let full = build_status_response(eng, tracked, false, "")
+    let full_json = "${std.json.encode(full)}\n"
+    // Build lite response by stripping peers_list without re-querying btorrent.Session!
+    let lite_transfers: Vec<daemon.IpcTransfer> = Vec.with_capacity(full.transfers.len())
+    for t in move full.transfers {
+        lite_transfers.push(daemon.IpcTransfer {
+            info_hash: t.info_hash,
+            name: t.name,
+            magnet: t.magnet,
+            state: t.state,
+            progress_ppm: t.progress_ppm,
+            total_done: t.total_done,
+            total_wanted: t.total_wanted,
+            download_rate: t.download_rate,
+            upload_rate: t.upload_rate,
+            peers: t.peers,
+            seeds: t.seeds,
+            paused: t.paused,
+            save_path: t.save_path,
+            category: t.category,
+            tracker_error: t.tracker_error,
+            piece_bar: t.piece_bar,
+        })
+    }
+    let lite = daemon.IpcResponse {
+        ok: full.ok,
+        message: full.message,
+        pid: full.pid,
+        version: full.version,
+        dht_nodes: full.dht_nodes,
+        down_limit: full.down_limit,
+        up_limit: full.up_limit,
+        transfers: move lite_transfers,
+    }
+    let lite_json = "${std.json.encode(lite)}\n"
+    std.sync.Shared.with_mutex(cache, { mut c =>
+        c.ready = true
+        c.full_json = full_json
+        c.lite_json = lite_json
+        c.updated_ns = now_ns
+    })
+}
+
+priv fn run_daemon_live(
+    cfg: config.Config,
+    sock_path: str,
+    move eng_cfg: engine.Config,
+) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, http.HostLookup, http.Client } fails { btorrent.Error, std.sys.IoError } {
+    // Blocking UNIX listener owned by dedicated IPC acceptor + 8-worker pool (zero Slowloris DoS!).
+    let listener = std.sys.Unix.listen(sock_path, 64)?
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = (try std.sys.Fs.remove(sock_path)).ok()
+    }
+
+    let (sess, lanes) = btorrent.start(eng_cfg.to_btorrent())?
+    defer lanes.close()
+    let actor_waker = sess.waker()
+    defer actor_waker.release()
+    let cmd_ch = std.sync.Channel.new<ActorCmd>(256)
+    defer std.sync.Channel.close_drain(move cmd_ch, { move c =>
+        let ActorCmd { reply, .. } = move c
+        std.sync.Sink.release(move reply)
+    })
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(64)
+    defer std.sync.Channel.close_drain(move conn_ch, { move fd => std.sys.Net.close_quiet(move fd) })
+    let cache = std.sync.Shared.new_mutex(StatusCache {})
+    defer std.sync.Shared.release_mutex(move cache)
+    let last_read_ns = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move last_read_ns)
+    let stopping = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stopping)
+
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        let eng = engine.Engine { session: sess, config: eng_cfg }
+        defer engine.Engine.stop(move eng)
+
+        let tracked: Vec<TrackedItem> = []
+        let restored_hashes: Set<str> = Set.new()
+
+        // 1. Restore native btorrent .fastresume files first (instant resume, zero rehash).
+        for params in move engine.load_all_resume_files(cfg.dir) {
+            let save_p = if params.save_path.is_empty() { cfg.download_dir.clone() } else { params.save_path.clone() }
+            if (try eng.session.add(move params)).ok() is .Some(res) {
+                if (try eng.session.status(res.torrent)).ok() is .Some(st) {
+                    let h = core.to_ascii_lower(st.info_hash.best().hex())
+                    let _ = restored_hashes.insert(h.clone())
+                    let hm = if st.has_metadata {
+                        engine.PieceHeatmapCache.from_bitfield(st.pieces, 32)
+                    } else {
+                        engine.PieceHeatmapCache {}
+                    }
+                    tracked.push(TrackedItem {
+                        id: res.torrent,
+                        magnet: "magnet:?xt=urn:btih:${h}",
+                        save_path: save_p,
+                        meta_saved: st.has_metadata,
+                        completed_fired: st.state is .Finished | .Seeding,
+                        heatmap: move hm,
+                    })
+                }
+            }
+        }
+
+        // 2. Restore any state.json entries that did not yet have a .fastresume file.
+        let st = (try config.State.load(cfg.state_path())).ok() ?? config.State.new()
+        for e in st.entries {
+            if !e.magnet.starts_with("magnet:?") { continue }
+            let low_mag = core.to_ascii_lower(e.magnet)
+            let already = for h in restored_hashes.items_view() {
+                if !h.is_empty() && low_mag.contains(h) { break true }
+            } else { false }
+            if already { continue }
+            let dir = if e.download_dir.is_empty() { cfg.download_dir.clone() } else { e.download_dir.clone() }
+            let added: Option<btorrent.TorrentId> = try { .Some(eng.add_magnet(e.magnet, dir)?) } catch {
+                btorrent.Error { .. } => .None,
+                btorrent.Fault { .. } => .None,
+            }
+            if added is .Some(id) {
+                if e.paused { let _ = (try eng.pause(id)).ok() }
+                tracked.push(TrackedItem {
+                    id,
+                    magnet: e.magnet.clone(),
+                    save_path: dir,
+                    category: e.category.clone(),
+                    completed_fired: e.done,
+                })
+            }
+        }
+
+        let seed_policy = daemon.SeedPolicy {
+            max_ratio: cfg.max_seed_ratio,
+            max_seed_seconds: if cfg.max_seed_minutes > 0 { (cfg.max_seed_minutes * 60).to_u64() } else { 0 },
+        }
+        let quiet_win = daemon.parse_quiet_hours(cfg.quiet_hours)
+        let quiet_down = match core.parse_byte_size(cfg.quiet_down_limit) { .Some(v) => v.to_i64(), .None => 0 }
+        let quiet_up = match core.parse_byte_size(cfg.quiet_up_limit) { .Some(v) => v.to_i64(), .None => 0 }
+        let quiet_applied = false
+        let rss_seen: Set<str> = Set.new()
+
+        let started_at_ns = std.sys.Clock.now()
+        // Prime lock-free status cache immediately before accepting first IPC client.
+        refresh_status_cache(eng, tracked, cache, started_at_ns)
+
+        let ipc_workers = Vec.new_linear()
+        for _ in 0..IPC_WORKERS {
+            ipc_workers.push_linear(fork {
+                let w_tx = cmd_ch.sink()
+                defer std.sync.Sink.release(move w_tx)
+                let w_waker = actor_waker.share()
+                defer w_waker.release()
+                let w_cache = cache.share()
+                defer std.sync.Shared.release_mutex(move w_cache)
+                let w_read = last_read_ns.share()
+                defer std.sync.Shared.release_atomic(move w_read)
+                let w_stopping = stopping.share()
+                defer std.sync.Shared.release_atomic(move w_stopping)
+                ipc_worker_loop(conn_ch, w_tx, w_waker, w_cache, w_read, w_stopping)
+            })
+        }
+        let ipc_accept = fork {
+            let a_tx = conn_ch.sink()
+            defer std.sync.Sink.release(move a_tx)
+            let a_stopping = stopping.share()
+            defer std.sync.Shared.release_atomic(move a_stopping)
+            ipc_acceptor_loop(listener, a_tx, a_stopping)
+        }
+        defer {
+            stopping.with({ a => a.store(true, .Release) })
+            // Self-connect briefly to unblock accept() cleanly if still waiting.
+            if (try std.sys.Unix.connect(sock_path)).ok() is .Some(wake_fd) {
+                std.sys.Net.close_quiet(move wake_fd)
+            }
+            ipc_accept.join_ok()
+            std.sync.Channel.close(conn_ch)
+            ipc_workers.drain_with { move t => t.join_ok() }
+        }
+        let proxy_route = (try cfg.proxy_route()).ok() ?? config.ProxyRoute {}
+
+        let last_housekeep_ns: u64 = 0
+        let last_cache_ns = started_at_ns
+        let has_active = false
+        let cache_dirty = false
+        let last_resume_ns = started_at_ns
+        let last_dht_save_ns = started_at_ns
+        let last_auto_ns: u64 = 0
+        let last_update_check_ns: u64 = 0
+
+        println("tork daemon running (PID ${std.sys.Process.pid()}, ${tracked.len()} resumed)")
+
+        loop {
+            // 1. Drain all queued IPC actor commands immediately (woken in <50us via Session.waker()).
+            let stop_now = false
+            let mutated = false
+            loop {
+                match cmd_ch.try_recv() {
+                    .Ok(cmd) => {
+                        let ActorCmd { req, reply } = move cmd
+                        let (should_stop, did_mutate, resp) = execute_actor_cmd(req, cfg, proxy_route, mut eng, mut tracked)
+                        let _ = reply.send(move resp)
+                        std.sync.Sink.release(move reply)
+                        if did_mutate { mutated = true }
+                        if should_stop {
+                            stopping.with({ a => a.store(true, .Release) })
+                            stop_now = true
+                            break
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+            if mutated && !stop_now {
+                let t_mut = std.sys.Clock.now()
+                refresh_status_cache(eng, tracked, cache, t_mut)
+                last_cache_ns = t_mut
+                cache_dirty = false
+            }
+
+            if stop_now {
+                // Persist warm DHT routing table + flush fastresume for all torrents cleanly.
+                let _ = eng.save_dht_state(cfg.dir)
+                for it in tracked {
+                    let _ = (try eng.request_resume_save(it.id, true)).ok()
+                }
+                let flush_end = std.sys.Clock.now() + 500_000_000
+                while std.sys.Clock.now() < flush_end {
+                    let alerts = (try eng.session.wait_alerts(50_000_000)).ok() ?? []
+                    if alerts.is_empty() { break }
+                    for p in alerts {
+                        if p.alert is .SaveResumeData { torrent, data } {
+                            if (try eng.session.status(torrent)).ok() is .Some(st_r) {
+                                let _ = engine.save_resume_bytes(cfg.dir, st_r.info_hash.best().hex(), data)
+                            }
+                        }
+                    }
+                }
+                break
+            }
+
+            let now = std.sys.Clock.now()
+            // 2. Lightweight 4 Hz housekeeping + Dead-Swarm 30s Watchdog.
+            if last_housekeep_ns == 0 || now - last_housekeep_ns >= 250_000_000 {
+                last_housekeep_ns = now
+                has_active = false
+                for idx in 0..tracked.len() {
+                    let tid = tracked[idx].id
+                    if (try eng.session.status(tid)).ok() is .Some(st) {
+                        let is_active_dl = !st.paused && (st.state is .Downloading | .DownloadingMetadata | .CheckingResumeData | .CheckingFiles)
+                        if is_active_dl { has_active = true }
+
+                        if st.has_metadata && tracked[idx].heatmap.total_pieces == 0 && st.pieces.len() > 0 {
+                            tracked[idx].heatmap = engine.PieceHeatmapCache.from_bitfield(st.pieces, 32)
+                            cache_dirty = true
+                        }
+                        if !tracked[idx].meta_saved && st.has_metadata {
+                            tracked[idx].meta_saved = true
+                            let _ = (try eng.request_resume_save(tid, true)).ok()
+                            cache_dirty = true
+                        }
+                        if !tracked[idx].completed_fired && (st.state is .Finished | .Seeding) {
+                            tracked[idx].completed_fired = true
+                            tracked[idx].heatmap = engine.PieceHeatmapCache.from_bitfield(st.pieces, 32)
+                            let _ = (try eng.request_resume_save(tid, true)).ok()
+                            cache_dirty = true
+                            if !cfg.on_complete.trim().is_empty() {
+                                let _ = daemon.run_on_complete_hook(
+                                    cfg.on_complete,
+                                    daemon.CompleteEvent {
+                                        name: st.name.clone(),
+                                        path: std.path.join(tracked[idx].save_path, st.name),
+                                        category: tracked[idx].category.clone(),
+                                        info_hash: st.info_hash.best().hex(),
+                                    },
+                                )
+                            }
+                        }
+                        if !st.paused && st.state is .Seeding && daemon.should_stop_seeding(st.all_time_upload, st.all_time_download, st.seeding_seconds, seed_policy) {
+                            let _ = (try eng.pause(tid)).ok()
+                            cache_dirty = true
+                        }
+
+                        // Dead-Swarm Watchdog: if stuck at 0 peers for >= 30s on an active
+                        // download/metadata fetch, force impatient reannounce + fallback trackers.
+                        if !st.paused && (st.state is .DownloadingMetadata | .Downloading) && st.peers == 0 {
+                            if tracked[idx].zero_peer_since_ns == 0 {
+                                tracked[idx].zero_peer_since_ns = now
+                            } else if now - tracked[idx].zero_peer_since_ns >= 30_000_000_000 {
+                                let can_rescue = tracked[idx].last_rescue_ns == 0 || (now - tracked[idx].last_rescue_ns) >= 60_000_000_000
+                                if can_rescue {
+                                    tracked[idx].last_rescue_ns = now
+                                    let is_local_hint = tracked[idx].magnet.contains("x.pe=127.0.0.1")
+                                    let allow_public = !eng.config.strict_proxy && !is_local_hint && (st.announcing_to_dht || !st.has_metadata)
+                                    let _ = (try eng.rescue_stalled_swarm(tid, allow_public)).ok()
+                                }
+                            }
+                        } else if st.peers > 0 {
+                            tracked[idx].zero_peer_since_ns = 0
+                        }
+                    }
+                }
+            }
+
+            // Demand-driven lazy cache refresh: ONLY serialize full+lite JSON when an IPC
+            // client has actually polled `status` in the last 3s (zero headless CPU/heap churn!).
+            let recent_reader = {
+                let lr = last_read_ns.with({ a => a.load(.Acquire) })
+                lr > 0 && now >= lr && (now - lr) < 3_000_000_000
+            }
+            let cache_period: u64 = if has_active || cache_dirty { 250_000_000 } else { 400_000_000 }
+            if recent_reader && now - last_cache_ns >= cache_period {
+                refresh_status_cache(eng, tracked, cache, now)
+                last_cache_ns = now
+                cache_dirty = false
+            }
+
+            // 3. Periodic fastresume checkpoint + disk-space safety guard every 30s.
+            if now - last_resume_ns >= 30_000_000_000 {
+                last_resume_ns = now
+                if cfg.min_free_gib > 0 {
+                    if free_disk_bytes(cfg.download_dir) is .Some(avail) {
+                        let floor = cfg.min_free_gib * core.GIB
+                        if avail < floor {
+                            std.sys.Stdio.eprintln("tork daemon: low disk space (${core.format_bytes(avail)} free < ${cfg.min_free_gib} GiB) — pausing active downloads")
+                            for it in tracked {
+                                if (try eng.session.status(it.id)).ok() is .Some(st_d) {
+                                    if !st_d.paused && (st_d.state is .Downloading | .DownloadingMetadata) {
+                                        let _ = (try eng.pause(it.id)).ok()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for it in tracked {
+                    let _ = (try eng.request_resume_save(it.id, false)).ok()
+                }
+            }
+
+            // 4. Persist warm DHT routing table every 5 minutes.
+            if now - last_dht_save_ns >= 300_000_000_000 {
+                last_dht_save_ns = now
+                let _ = eng.save_dht_state(cfg.dir)
+            }
+
+            // 5. Periodic watch-dir, RSS, and quiet-hours bandwidth schedule every 60s.
+            if last_auto_ns == 0 || now - last_auto_ns >= 60_000_000_000 {
+                last_auto_ns = now
+                if !cfg.watch_dir.trim().is_empty() {
+                    for hit in move daemon.scan_watch_dir(cfg.watch_dir) {
+                        let c_hit = core.classify_input(hit.target)
+                        if add_classified_to_engine(mut eng, c_hit, cfg.download_dir, proxy_route) is .Some(id) {
+                            if push_tracked_dedup(mut tracked, TrackedItem { id, magnet: hit.target, save_path: cfg.download_dir.clone(), category: hit.category }) {
+                                cache_dirty = true
+                            }
+                        }
+                    }
+                }
+                if !cfg.rss_url.trim().is_empty() {
+                    let feed_items = fetch.fetch_rss_feed_via(proxy_route, cfg.rss_url)
+                    let inc = split_csv_nonempty(cfg.rss_include)
+                    let exc = split_csv_nonempty(cfg.rss_exclude)
+                    for hit in move daemon.match_rss_items(feed_items, inc, exc, "", mut rss_seen) {
+                        let c_hit = core.classify_input(hit.target)
+                        if add_classified_to_engine(mut eng, c_hit, cfg.download_dir, proxy_route) is .Some(id) {
+                            if push_tracked_dedup(mut tracked, TrackedItem { id, magnet: hit.target, save_path: cfg.download_dir.clone(), category: hit.category }) {
+                                cache_dirty = true
+                            }
+                        }
+                    }
+                }
+                if quiet_win is .Some(win) {
+                    let in_quiet = daemon.is_in_quiet_window(daemon.current_local_minute_of_day(), win)
+                    if in_quiet && !quiet_applied {
+                        let _ = (try eng.set_limits(quiet_down, quiet_up)).ok()
+                        quiet_applied = true
+                        cache_dirty = true
+                    } else if !in_quiet && quiet_applied {
+                        let _ = (try eng.set_limits(0, 0)).ok()
+                        quiet_applied = false
+                        cache_dirty = true
+                    }
+                }
+            }
+
+            // 6. Idle release check every 6 hours when updates != "off", no active downloads,
+            // and no strict SOCKS5 proxy (never leak direct GitHub HTTPS when proxied).
+            let six_hours_ns: u64 = 6 * 3600 * 1_000_000_000
+            if !has_active && !proxy_route.enabled && cfg.updates_mode() != "off" && now - started_at_ns >= 60_000_000_000 && (last_update_check_ns == 0 || now - last_update_check_ns >= six_hours_ns) {
+                last_update_check_ns = now
+                let uc = daemon.read_update_cache(cfg.dir)
+                let wall_sec = std.time.wall_ns() / 1_000_000_000
+                if uc.checked_at == 0 || wall_sec < uc.checked_at || wall_sec - uc.checked_at >= 6 * 3600 {
+                    if fetch.latest_release_tag("melqtx/tork") is .Some(tag) {
+                        uc.latest = tag
+                        uc.checked_at = wall_sec
+                        let _ = daemon.write_update_cache(cfg.dir, uc)
+                    }
+                }
+            }
+
+            // 7. Block cleanly in btorrent until alert OR <50us Session.waker() wakeup!
+            for p in eng.session.wait_alerts(engine.adaptive_alert_wait_ns(has_active))? {
+                match p.alert {
+                    .PieceFinished { torrent, piece } => {
+                        // O(1) incremental heatmap update!
+                        for idx in 0..tracked.len() {
+                            if tracked[idx].id == torrent {
+                                if tracked[idx].heatmap.mark_piece(piece) {
+                                    cache_dirty = true
+                                }
+                                break
+                            }
+                        }
+                    }
+                    .SaveResumeData { torrent, data } => {
+                        if (try eng.session.status(torrent)).ok() is .Some(st_r) {
+                            let _ = engine.save_resume_bytes(cfg.dir, st_r.info_hash.best().hex(), data)
+                        }
+                    }
+                    .StateChanged { .. } => {
+                        cache_dirty = true
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
+priv fn split_csv_nonempty(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Adds any classified torrent target (magnet, infohash, local `.torrent` file,
+/// or `.torrent` HTTP/HTTPS URL via strict SOCKS5h when proxied) to `eng`.
+priv fn add_classified_to_engine(
+    mut eng: engine.Engine,
+    classified: core.ClassifiedInput,
+    dl_dir: str,
+    proxy: config.ProxyRoute,
+) -> Option<btorrent.TorrentId> needs { std.sys.Host, http.HostLookup, http.Client } {
+    match classified.kind {
+        .Magnet | .InfoHashV1 | .InfoHashV2 => {
+            try { .Some(eng.add_magnet(classified.value, dl_dir)?) } catch {
+                btorrent.Error { .. } => .None,
+                btorrent.Fault { .. } => .None,
+            }
+        }
+        .LocalTorrentHint | .Query => {
+            try {
+                let params = btorrent.load_torrent(classified.value, dl_dir, btorrent.TorrentLimits {})?
+                .Some(eng.session.add(move params)?.torrent)
+            } catch {
+                btorrent.Error { .. } => .None,
+                btorrent.Fault { .. } => .None,
+            }
+        }
+        .TorrentUrl => {
+            let bytes = fetch.fetch_bytes(proxy, classified.value)?
+            try { .Some(eng.add_torrent_bytes(bytes, dl_dir, move [])?) } catch {
+                btorrent.Error { .. } => .None,
+                btorrent.Fault { .. } => .None,
+            }
+        }
+    }
+}
+
+/// Inserts `item` into `tracked` only if its `TorrentId` is not already present,
+/// preventing duplicate transfer rows when the same magnet/torrent is added twice.
+priv fn push_tracked_dedup(mut tracked: Vec<TrackedItem>, move item: TrackedItem) -> bool {
+    let exists = for it in tracked {
+        if it.id == item.id { break true }
+    } else { false }
+    if exists { return false }
+    tracked.push(move item)
+    true
+}
+
+/// Executes one IPC command purely on the Engine Actor (never blocks on socket I/O).
+/// Returns `(should_stop, did_mutate, response)`.
+priv fn execute_actor_cmd(
+    req: daemon.IpcRequest,
+    cfg: config.Config,
+    proxy: config.ProxyRoute,
+    mut eng: engine.Engine,
+    mut tracked: Vec<TrackedItem>,
+) -> (bool, bool, daemon.IpcResponse) needs { std.sys.Host, btorrent.device.Device, http.HostLookup, http.Client } {
+    match req.op {
+        "stop" => {
+            (true, false, daemon.IpcResponse {
+                ok: true,
+                message: "daemon stopping",
+                pid: std.sys.Process.pid(),
+                version: VERSION,
+                dht_nodes: eng.dht_nodes(),
+            })
+        }
+        "status" => {
+            let lite_mode = req.target == "lite"
+            let peers_only_hash = if req.target == "peers" { core.to_ascii_lower(req.hash.trim()) } else { "" }
+            (false, false, build_status_response(eng, tracked, lite_mode, peers_only_hash))
+        }
+        "add" | "play" => {
+            let classified = core.classify_input(req.target)
+            let dir = if !req.save_path.trim().is_empty() {
+                req.save_path.trim()
+            } else {
+                (try cfg.organization.resolve_dir(cfg.download_dir, req.category)).ok() ?? cfg.download_dir.clone()
+            }
+            let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+            let added = add_classified_to_engine(mut eng, classified, dir, proxy)
+            match added {
+                .Some(id) => {
+                    if req.op == "play" {
+                        let _ = (try eng.session.set_sequential_from(id, 0)).ok()
+                    }
+                    let is_new = push_tracked_dedup(mut tracked, TrackedItem {
+                        id,
+                        magnet: classified.value.clone(),
+                        save_path: dir.clone(),
+                        category: req.category.clone(),
+                    })
+                    if is_new {
+                        let st = (try config.State.load(cfg.state_path())).ok() ?? config.State.new()
+                        let title = if !req.title.trim().is_empty() { req.title.trim() } else if !classified.name.is_empty() { classified.name } else { classified.value.clone() }
+                        st.upsert(config.StateEntry {
+                            magnet: classified.value,
+                            name: title,
+                            category: req.category.clone(),
+                            download_dir: dir,
+                        })
+                        let _ = (try st.save(cfg.state_path())).ok()
+                    }
+                    let added_hash = match (try eng.session.status(id)).ok() {
+                        .Some(s) => core.to_ascii_lower(s.info_hash.best().hex()),
+                        .None => "",
+                    }
+                    let msg = if !is_new {
+                        "already queued"
+                    } else if req.op == "play" {
+                        "prioritized for streaming"
+                    } else {
+                        "added"
+                    }
+                    (false, is_new || req.op == "play", daemon.IpcResponse { ok: true, message: msg, info_hash: added_hash })
+                }
+                .None => {
+                    (false, false, daemon.IpcResponse { ok: false, message: "failed to add torrent" })
+                }
+            }
+        }
+        "limits" => {
+            let dl = if req.down_limit >= 0 { req.down_limit } else { eng.config.download_rate_limit }
+            let ul = if req.up_limit >= 0 { req.up_limit } else { eng.config.upload_rate_limit }
+            let ok = (try eng.set_limits(dl, ul)).is_ok()
+            (false, ok, daemon.IpcResponse {
+                ok,
+                message: if ok { "limits updated" } else { "failed to apply limits" },
+                down_limit: eng.config.download_rate_limit,
+                up_limit: eng.config.upload_rate_limit,
+            })
+        }
+        "stream_info" => {
+            let key = core.to_ascii_lower(if !req.hash.trim().is_empty() { req.hash.trim() } else { req.target.trim() })
+            let found_idx: Option<u64> = for idx in 0..tracked.len() {
+                if (try eng.session.status(tracked[idx].id)).ok() is .Some(st_i) {
+                    let h = core.to_ascii_lower(st_i.info_hash.best().hex())
+                    if key.is_empty() || h.starts_with(key) || core.to_ascii_lower(tracked[idx].magnet).contains(key) {
+                        break .Some(idx)
+                    }
+                }
+            } else { .None }
+            let .Some(tidx) = found_idx else {
+                return (false, false, daemon.IpcResponse { ok: false, message: "torrent not found" })
+            }
+            let tid = tracked[tidx].id
+            let save_p = tracked[tidx].save_path.clone()
+            let .Some(st_t) = (try eng.session.status(tid)).ok() else {
+                return (false, false, daemon.IpcResponse { ok: false, message: "status unavailable" })
+            }
+            let h_hex = core.to_ascii_lower(st_t.info_hash.best().hex())
+            let tr_snap = build_status_response(eng, tracked[tidx..(tidx + 1)], true, "").transfers
+            if !st_t.has_metadata {
+                let _ = (try eng.session.set_sequential_from(tid, 0)).ok()
+                return (false, false, daemon.IpcResponse {
+                    ok: true,
+                    message: "fetching",
+                    info_hash: h_hex,
+                    transfers: move tr_snap,
+                })
+            }
+            let .Some(layout) = (try eng.session.layout(tid)).ok() else {
+                return (false, false, daemon.IpcResponse {
+                    ok: true,
+                    message: "fetching",
+                    info_hash: h_hex,
+                    transfers: move tr_snap,
+                })
+            }
+            let candidates: Vec<stream.FileEntry> = Vec.with_capacity(layout.files.len())
+            for f in layout.files {
+                candidates.push(stream.FileEntry {
+                    path: if f.pad { "" } else { f.path.clone() },
+                    size: if f.pad { 0 } else { f.size },
+                })
+            }
+            let picked_idx: Option<u64> = if req.file_index >= 0 && req.file_index.to_u64() < layout.files.len() {
+                .Some(req.file_index.to_u64())
+            } else {
+                stream.pick_video_file(candidates)
+            }
+            let .Some(vidx) = picked_idx else {
+                return (false, false, daemon.IpcResponse {
+                    ok: false,
+                    message: "no playable video file found in torrent",
+                    info_hash: h_hex,
+                    transfers: move tr_snap,
+                })
+            }
+            let vfile = layout.files[vidx]
+            let f_u32 = vidx.to_u32()
+            let f_size = vfile.size
+            let disk_path = std.path.join(save_p, vfile.path)
+            let is_done = st_t.state is .Finished | .Seeding
+            let ready: u64 = if is_done {
+                f_size
+            } else {
+                let _ = (try eng.session.set_sequential_from(tid, 0)).ok()
+                let head_len = if f_size < 8 * core.MIB { f_size } else { 8 * core.MIB }
+                let got = (try eng.session.want_range(tid, f_u32, 0, head_len)).ok() ?? 0
+                if f_size > 2 * core.MIB {
+                    let _ = (try eng.session.want_range(tid, f_u32, f_size - 2 * core.MIB, 2 * core.MIB)).ok()
+                }
+                got
+            }
+            let sub_disk = match stream.pick_subtitle_file(candidates, vfile.path) {
+                .Some(sidx) => {
+                    let sp = std.path.join(save_p, layout.files[sidx].path)
+                    if std.sys.Fs.exists(sp) ?? false { sp } else { "" }
+                }
+                .None => "",
+            }
+            (false, false, daemon.IpcResponse {
+                ok: true,
+                message: if is_done { "done" } else { "streaming" },
+                info_hash: h_hex,
+                save_path: save_p,
+                file_index: vidx.to_i64(),
+                file_path: disk_path,
+                file_size: f_size,
+                ready_bytes: ready,
+                sub_path: sub_disk,
+                transfers: move tr_snap,
+            })
+        }
+        "want_range" => {
+            let key = core.to_ascii_lower(req.hash.trim())
+            let found_idx: Option<u64> = for idx in 0..tracked.len() {
+                if (try eng.session.status(tracked[idx].id)).ok() is .Some(st_w) {
+                    let h = core.to_ascii_lower(st_w.info_hash.best().hex())
+                    if key.is_empty() || h.starts_with(key) || core.to_ascii_lower(tracked[idx].magnet).contains(key) {
+                        break .Some(idx)
+                    }
+                }
+            } else { .None }
+            let .Some(tidx) = found_idx else {
+                return (false, false, daemon.IpcResponse { ok: false, message: "torrent not found" })
+            }
+            let tid = tracked[tidx].id
+            let save_p = tracked[tidx].save_path.clone()
+            let .Some(st_w) = (try eng.session.status(tid)).ok() else {
+                return (false, false, daemon.IpcResponse { ok: false, message: "status unavailable" })
+            }
+            let .Some(layout) = (try eng.session.layout(tid)).ok() else {
+                return (false, false, daemon.IpcResponse { ok: false, message: "metadata pending" })
+            }
+            let fidx: u64 = if req.file_index >= 0 && req.file_index.to_u64() < layout.files.len() {
+                req.file_index.to_u64()
+            } else {
+                let candidates: Vec<stream.FileEntry> = Vec.with_capacity(layout.files.len())
+                for f in layout.files {
+                    candidates.push(stream.FileEntry { path: if f.pad { "" } else { f.path.clone() }, size: if f.pad { 0 } else { f.size } })
+                }
+                match stream.pick_video_file(candidates) {
+                    .Some(v) => v,
+                    .None => return (false, false, daemon.IpcResponse { ok: false, message: "no playable video" }),
+                }
+            }
+            let vfile = layout.files[fidx]
+            let f_size = vfile.size
+            let disk_path = std.path.join(save_p, vfile.path)
+            let is_done = st_w.state is .Finished | .Seeding
+            let want_len = if req.range_len > 0 { req.range_len } else { 2 * core.MIB }
+            let ready: u64 = if is_done {
+                if req.range_start < f_size {
+                    let avail = f_size - req.range_start
+                    if avail < want_len { avail } else { want_len }
+                } else {
+                    0
+                }
+            } else {
+                (try eng.session.want_range(tid, fidx.to_u32(), req.range_start, want_len)).ok() ?? 0
+            }
+            (false, false, daemon.IpcResponse {
+                ok: true,
+                message: if is_done { "done" } else { "streaming" },
+                info_hash: core.to_ascii_lower(st_w.info_hash.best().hex()),
+                save_path: save_p,
+                file_index: fidx.to_i64(),
+                file_path: disk_path,
+                file_size: f_size,
+                ready_bytes: ready,
+            })
+        }
+        "files" => {
+            let key = core.to_ascii_lower(req.hash.trim())
+            let found_id: Option<btorrent.TorrentId> = for it in tracked {
+                if (try eng.session.status(it.id)).ok() is .Some(st_f) {
+                    let h = core.to_ascii_lower(st_f.info_hash.best().hex())
+                    if key.is_empty() || h.starts_with(key) || core.to_ascii_lower(it.magnet).contains(key) {
+                        break .Some(it.id)
+                    }
+                }
+            } else { .None }
+            match found_id {
+                .Some(id) => {
+                    let raw_files: Vec<engine.TorrentFileInfo> = try { eng.files(id)? } catch {
+                        btorrent.Error { .. } => [],
+                    }
+                    let ipc_files: Vec<daemon.IpcFile> = Vec.with_capacity(raw_files.len())
+                    for f in move raw_files {
+                        ipc_files.push(daemon.IpcFile {
+                            index: f.index,
+                            path: f.path,
+                            size: f.size,
+                            verified: f.verified,
+                            priority: f.priority,
+                        })
+                    }
+                    (false, false, daemon.IpcResponse { ok: true, files: move ipc_files })
+                }
+                .None => {
+                    (false, false, daemon.IpcResponse { ok: false, message: "torrent not found" })
+                }
+            }
+        }
+        "set_file" => {
+            let key = core.to_ascii_lower(req.hash.trim())
+            let ok = false
+            if req.file_index >= 0 && req.file_priority >= 0 {
+                for it in tracked {
+                    if (try eng.session.status(it.id)).ok() is .Some(st_s) {
+                        let h = core.to_ascii_lower(st_s.info_hash.best().hex())
+                        if key.is_empty() || h.starts_with(key) || core.to_ascii_lower(it.magnet).contains(key) {
+                            let prio: u8 = if req.file_priority > 7 { 7u8 } else { req.file_priority.to_u8() }
+                            ok = (try eng.set_file_priority(it.id, req.file_index.to_u32(), prio)).is_ok()
+                            break
+                        }
+                    }
+                }
+            }
+            (false, ok, daemon.IpcResponse { ok, message: if ok { "updated" } else { "failed" } })
+        }
+        "pause" | "resume" | "remove" | "recheck" => {
+            let key = core.to_ascii_lower(if !req.hash.is_empty() { req.hash.trim() } else { req.target.trim() })
+            let matched: u64 = 0
+            let next: Vec<TrackedItem> = []
+            for it in move std.mem.take(mut tracked) {
+                let st_opt = (try eng.session.status(it.id)).ok()
+                let snap_hash = match st_opt { .Some(s) => core.to_ascii_lower(s.info_hash.best().hex()), .None => "" }
+                let low_mag = core.to_ascii_lower(it.magnet)
+                let hit = key == "all" || (!key.is_empty() && (snap_hash.starts_with(key) || low_mag == key || low_mag.contains(key)))
+                if hit { matched += 1 }
+                if hit && req.op == "remove" {
+                    if !snap_hash.is_empty() {
+                        engine.remove_resume_file(cfg.dir, snap_hash)
+                    }
+                    let st = (try config.State.load(cfg.state_path())).ok() ?? config.State.new()
+                    if st.remove(it.magnet) {
+                        let _ = (try st.save(cfg.state_path())).ok()
+                    }
+                    let _ = (try eng.remove(it.id, req.delete_files)).ok()
+                    continue
+                }
+                if hit && req.op == "pause" { let _ = (try eng.pause(it.id)).ok() }
+                if hit && req.op == "resume" { let _ = (try eng.resume(it.id)).ok() }
+                if hit && req.op == "recheck" {
+                    it.heatmap = engine.PieceHeatmapCache {}
+                    let _ = (try eng.recheck(it.id)).ok()
+                }
+                next.push(move it)
+            }
+            tracked = move next
+            let msg = if matched == 0 {
+                "no matching transfer"
+            } else if req.op == "remove" && req.delete_files {
+                "removed ${matched} transfer(s) and deleted files"
+            } else {
+                "updated ${matched} transfer(s)"
+            }
+            (false, matched > 0, daemon.IpcResponse { ok: matched > 0, message: msg })
+        }
+        _ => {
+            (false, false, daemon.IpcResponse { ok: false, message: "unknown op" })
+        }
+    }
+}
+
+priv fn run_status(args: [str]) -> u8 needs { std.sys.Host } {
+    let as_json = !args.is_empty() && args[0] == "--json"
+    let dir = default_config_dir()
+    let sock = daemon.ipc_socket_path(dir)
+    let live_web: Option<web.ServerState> = match web.read_web_state(dir) {
+        .Some(ws) => if web.probe_web_server(ws) { .Some(ws) } else { .None },
+        .None => .None,
+    }
+    match daemon.ipc_call(sock, daemon.IpcRequest { op: "status" }) {
+        .Some(resp) => {
+            if as_json {
+                println(std.json.encode(resp))
+            } else {
+                println("tork daemon running (PID ${resp.pid}, v${resp.version}) · ${resp.transfers.len()} transfer(s)")
+                if live_web is .Some(ws) {
+                    println("web UI: ${ws.url} (PID ${ws.pid})")
+                }
+                for t in resp.transfers {
+                    let pct = t.progress_ppm / 10000
+                    let bar = if t.piece_bar.is_empty() { "" } else { "  [${engine.render_piece_bar(t.piece_bar)}]" }
+                    println("  ${t.name} [${t.state}] ${pct}% · ↓${core.format_rate(t.download_rate)} · ${t.peers} peers${bar}")
+                }
+            }
+            0
+        }
+        .None => {
+            if as_json {
+                println("{\"ok\":false,\"message\":\"not running\",\"transfers\":[]}")
+            } else {
+                println("No tork daemon running.")
+                if live_web is .Some(ws) {
+                    println("web UI: ${ws.url} (PID ${ws.pid})")
+                }
+            }
+            0
+        }
+    }
+}
+
+priv fn run_stop() -> u8 needs { std.sys.Host } {
+    let dir = default_config_dir()
+    let sock = daemon.ipc_socket_path(dir)
+    let stopped_web = web.stop_web_server(dir)
+    let stopped_blood = daemon.ipc_call(sock, daemon.IpcRequest { op: "stop" }) is .Some(_)
+    let stopped_go = daemon.stop_legacy_go_daemon(dir)
+    if stopped_blood || stopped_go || stopped_web {
+        if (stopped_blood || stopped_go) && stopped_web {
+            println("tork daemon and web server stopped.")
+        } else if stopped_web {
+            println("tork web server stopped.")
+        } else {
+            println("tork daemon stopped.")
+        }
+    } else {
+        println("No tork daemon or web server running.")
+    }
+    0
+}
+
+priv fn run_limits(args: [str]) -> u8 needs { std.sys.Host } {
+    let dl: i64 = -1
+    let ul: i64 = -1
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--down" && i + 1 < args.len() {
+            if core.parse_byte_size(args[i + 1]) is .Some(v) { dl = v.to_i64() }
+            i += 2
+        } else if a == "--up" && i + 1 < args.len() {
+            if core.parse_byte_size(args[i + 1]) is .Some(v) { ul = v.to_i64() }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let sock = daemon.ipc_socket_path(default_config_dir())
+    match daemon.ipc_call(sock, daemon.IpcRequest { op: "limits", down_limit: dl, up_limit: ul }) {
+        .Some(resp) => {
+            println("Limits: down=${core.format_rate(resp.down_limit.to_u64())} up=${core.format_rate(resp.up_limit.to_u64())}")
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("tork: no daemon running (start one with `tork daemon`)")
+            1
+        }
+    }
+}
+
+// --- download (uses live daemon if running, otherwise standalone btorrent) ---
+
+priv fn run_download(args: [str], auto_daemon: bool) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, http.HostLookup, http.Client } {
+    let dl_dir = ""
+    let target = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-d" || a == "--download-dir") && i + 1 < args.len() {
+            dl_dir = args[i + 1].clone()
+            i += 2
+        } else if target.is_empty() {
+            target = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if target.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork download [-d DIR] <magnet | infohash | .torrent>")
+        return 2
+    }
+
+    let cfg = config.load_read_only(default_config_dir())
+    if !validate_proxy_or_report(cfg) { return 1 }
+    if auto_daemon || dl_dir.is_empty() {
+        let sock = daemon.ipc_socket_path(cfg.dir)
+        if auto_daemon {
+            let exe_path = (try std.sys.Process.self_path()).ok() ?? ""
+            let _ = daemon.ensure_daemon_running(exe_path, sock)
+        }
+        if daemon.ipc_call(sock, daemon.IpcRequest { op: "add", target: target.clone(), save_path: dl_dir.clone() }) is .Some(resp) {
+            if resp.ok {
+                println("Queued in running tork daemon.")
+                return 0
+            }
+        }
+    }
+    if dl_dir.is_empty() {
+        dl_dir = cfg.download_dir.clone()
+    }
+    let _ = (try std.sys.Fs.make_dir_all(dl_dir)).ok()
+
+    let eng_cfg = build_engine_config(cfg, dl_dir)
+    let proxy = (try cfg.proxy_route()).ok() ?? config.ProxyRoute {}
+    let classified = core.classify_input(target)
+    try { run_download_live(classified, dl_dir, move eng_cfg, proxy)? } catch {
+        btorrent.Error { message, .. } => { std.sys.Stdio.eprintln("tork: $message"); return 1 },
+        btorrent.Fault { message, .. } => { std.sys.Stdio.eprintln("tork: $message"); return 1 },
+    }
+    0
+}
+
+priv fn run_download_live(
+    classified: core.ClassifiedInput,
+    dl_dir: str,
+    move eng_cfg: engine.Config,
+    proxy: config.ProxyRoute,
+) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device, http.HostLookup, http.Client } fails { btorrent.Error, btorrent.Fault } {
+    let (sess, lanes) = btorrent.start(eng_cfg.to_btorrent())?
+    defer lanes.close()
+    let actor_waker = sess.waker()
+    defer actor_waker.release()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        let eng = engine.Engine { session: sess, config: eng_cfg }
+        defer engine.Engine.stop(move eng)
+
+        let id = match classified.kind {
+            .Magnet | .InfoHashV1 | .InfoHashV2 => eng.add_magnet(classified.value, dl_dir)?,
+            .LocalTorrentHint | .Query => {
+                let params = btorrent.load_torrent(classified.value, dl_dir, btorrent.TorrentLimits {})?
+                eng.session.add(move params)?.torrent
+            }
+            .TorrentUrl => {
+                let .Some(bytes) = fetch.fetch_bytes(proxy, classified.value) else {
+                    std.sys.Stdio.eprintln("tork: failed to fetch torrent URL: ${classified.value}")
+                    return
+                }
+                eng.add_torrent_bytes(bytes, dl_dir, move [])?
+            }
+        }
+
+        let last_print: u64 = 0
+        loop {
+            let _ = eng.session.wait_alerts(engine.ACTIVE_POLL_NS)?
+            let snap = eng.snapshot(id)?
+            let now = std.sys.Clock.now()
+            if now - last_print >= 300_000_000 || snap.state is .Done | .Seeding {
+                last_print = now
+                let pct = snap.progress_ppm / 10000
+                let rate_s = core.format_rate(snap.download_rate)
+                let done_s = core.format_bytes(snap.total_done)
+                let total_s = core.format_bytes(snap.total_wanted)
+                let bar = engine.render_piece_bar(snap.piece_bar)
+                let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("\r[${bar}] ${pct}% · ${done_s}/${total_s} · ${rate_s} · ${snap.peers}p\x1b[K"))).ok()
+            }
+            if snap.state is .Done | .Seeding {
+                println("\nCompleted: ${snap.name} -> $dl_dir")
+                return
+            }
+        }
+    }
+}
+
+// --- share / create (native .torrent creator + optional LAN seeder) ---
+
+struct ShareSpec {
+    path: str
+    out_file: str = ""
+    trackers: Vec<str> = []
+    comment: str = ""
+    is_private: bool = false
+    no_seed: bool = false
+}
+
+priv fn run_share(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } {
+    let spec = ShareSpec { path: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--tracker" || a == "-t") && i + 1 < args.len() {
+            spec.trackers.push(args[i + 1].clone())
+            i += 2
+        } else if (a == "-o" || a == "--output") && i + 1 < args.len() {
+            spec.out_file = args[i + 1].clone()
+            i += 2
+        } else if (a == "--comment" || a == "-c") && i + 1 < args.len() {
+            spec.comment = args[i + 1].clone()
+            i += 2
+        } else if a == "--private" {
+            spec.is_private = true
+            i += 1
+        } else if a == "--no-seed" {
+            spec.no_seed = true
+            i += 1
+        } else if spec.path.is_empty() {
+            spec.path = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if spec.path.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork share <file_or_dir> [--tracker URL] [--private] [--no-seed] [-o OUT.torrent]")
+        return 2
+    }
+    try { run_share_live(move spec)? } catch {
+        btorrent.Error { message, .. } => { std.sys.Stdio.eprintln("tork: $message"); return 1 },
+        btorrent.Fault { message, .. } => { std.sys.Stdio.eprintln("tork: $message"); return 1 },
+    }
+    0
+}
+
+priv fn run_share_live(move spec: ShareSpec) needs { std.sys.Host, std.tasks.Tasks, btorrent.device.Device } fails { btorrent.Error, btorrent.Fault } {
+    let nt = btorrent.create_torrent(spec.path, btorrent.CreateOptions {}, btorrent.CreateProgress.new())?
+    nt.created_by = "tork $VERSION"
+    nt.created = std.time.wall_ns() / 1_000_000_000
+    nt.private = spec.is_private
+    if !spec.comment.is_empty() { nt.comment = spec.comment.clone() }
+    for idx in 0..spec.trackers.len() {
+        nt.trackers.push(btorrent.Tracker { url: spec.trackers[idx].clone(), tier: if idx < 255 { idx.to_u8() } else { 255u8 } })
+    }
+    let made = nt.write()?
+    let meta = btorrent.Metainfo.parse(made)?
+    let hash_hex = btorrent.InfoHash.best(meta.info_hash).hex()
+    let home = (try std.path.parent(spec.path)).ok() ?? "."
+    let out_torrent = if !spec.out_file.is_empty() { spec.out_file.clone() } else { "${spec.path}.torrent" }
+    let _ = (try std.sys.Fs.write(out_torrent, made)).ok()
+    let priv_lbl = if spec.is_private { " [private]" } else { "" }
+    println("Created $out_torrent (${made.len()} bytes)${priv_lbl}")
+
+    if spec.no_seed {
+        let tr_part = std.bytes.Bytes.with_capacity(128)
+        for tr in spec.trackers {
+            tr_part.push_str("&tr=${fetch.url_encode_space(tr)}")
+        }
+        let tr_s = (try tr_part.to_str()).ok() ?? ""
+        println("Magnet: magnet:?xt=urn:btih:${hash_hex}${tr_s}")
+        return
+    }
+
+    let cfg = engine.Config { download_dir: home.clone(), seed_after_complete: true }
+    let (sess, lanes) = btorrent.start(cfg.to_btorrent())?
+    defer lanes.close()
+    scope {
+        let work = fork { lanes.run() }
+        defer work.join_ok()
+        let eng = engine.Engine { session: sess, config: cfg }
+        defer engine.Engine.stop(move eng)
+        let id = eng.add_torrent_bytes(made, home, move [])?
+        let port = eng.listen_port()
+        let port_wait_end = std.sys.Clock.now() + 2_000_000_000
+        while port == 0 && std.sys.Clock.now() < port_wait_end {
+            let _ = eng.session.wait_alerts(10_000_000)?
+            port = eng.listen_port()
+        }
+        let peer_hint = match detect_lan_ipv4() {
+            .Some(ip) if port > 0 => "&x.pe=${ip}:${port}",
+            _ => "",
+        }
+        let magnet = "magnet:?xt=urn:btih:${hash_hex}${peer_hint}"
+        println("Magnet: $magnet")
+        if (try core.render_qr(magnet)).ok() is .Some(qr) {
+            println("")
+            println(qr)
+            println("")
+        }
+        println("Seeding on port ${port} (Ctrl+C to stop)...")
+        loop {
+            let _ = eng.session.wait_alerts(engine.IDLE_POLL_NS)?
+            let snap = eng.snapshot(id)?
+            if snap.paused { break }
+        }
+    }
+}
+
+// --- web ---
+
+priv fn shell_quote_cli(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('\'')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+    (try out.to_str()).ok() ?? "''"
+}
+
+priv fn open_browser_url(url: str) -> bool needs { std.sys.Process } {
+    let opener = match std.os.target() {
+        .MacOs => "open",
+        .Linux => "xdg-open",
+        _ => "",
+    }
+    if opener.is_empty() { return false }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, url)
+    (try std.sys.Process.run_status(cmd)).is_ok()
+}
+
+priv fn run_web(args: [str]) -> u8 needs { std.sys.Host, std.tasks.Tasks, http.HostLookup, http.Client } {
+    let port: u16 = web.DEFAULT_PORT
+    let explicit_port = false
+    let lan = false
+    let no_open = false
+    let auto_daemon = true
+    let foreground = false
+    let stop_only = false
+    let restart = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--lan" {
+            lan = true
+            i += 1
+        } else if a == "--no-open" {
+            no_open = true
+            i += 1
+        } else if a == "--no-daemon" {
+            auto_daemon = false
+            i += 1
+        } else if a == "--foreground" || a == "--fg" {
+            foreground = true
+            i += 1
+        } else if a == "--stop" {
+            stop_only = true
+            i += 1
+        } else if a == "--restart" {
+            restart = true
+            i += 1
+        } else if a == "--port" && i + 1 < args.len() {
+            if (try std.num.parse_u64(args[i + 1])).ok() is .Some(n) {
+                if n <= 65535 {
+                    port = n.to_u16()
+                    explicit_port = true
+                }
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if (std.sys.Env.var("TORK_NO_OPEN") ?? "") == "1" {
+        no_open = true
+    }
+    let cfg = config.load_read_only(default_config_dir())
+    if stop_only {
+        if web.stop_web_server(cfg.dir) {
+            println("tork web server stopped.")
+        } else {
+            println("No tork web server running.")
+        }
+        return 0
+    }
+    if !validate_proxy_or_report(cfg) { return 1 }
+
+    let exe_path = (try std.sys.Process.self_path()).ok() ?? ""
+    if auto_daemon {
+        let _ = daemon.ensure_daemon_running(exe_path, daemon.ipc_socket_path(cfg.dir), cfg.dir)
+    }
+
+    // Default detached server mode: stays running even after closing the terminal!
+    if !foreground && !exe_path.trim().is_empty() {
+        if web.read_web_state(cfg.dir) is .Some(existing) {
+            if web.probe_web_server(existing) {
+                let same_mode = existing.lan == lan && (!explicit_port || existing.port == port)
+                if same_mode && !restart {
+                    let opened = if !no_open && !lan { open_browser_url(existing.url) } else { false }
+                    println("url:   ${existing.url}")
+                    println("state: ${if opened { "opened in your browser" } else { "running in background" }} (PID ${existing.pid})")
+                    if lan {
+                        if (try core.render_qr(existing.url)).ok() is .Some(qr) {
+                            println("")
+                            println(qr)
+                            println("\nScan from your phone on the same Wi-Fi.")
+                        }
+                    }
+                    println("the web app keeps running after you close this terminal (use `tork stop` to stop)")
+                    return 0
+                }
+                let _ = web.stop_web_server(cfg.dir)
+            }
+        }
+
+        let _ = (try std.sys.Fs.make_dir_all(cfg.dir)).ok()
+        let log_file = std.path.join(cfg.dir, "web.log")
+        let cmd_buf = std.bytes.Bytes.with_capacity(256)
+        cmd_buf.push_str("nohup ")
+        cmd_buf.push_str(shell_quote_cli(exe_path))
+        cmd_buf.push_str(" --config-dir ")
+        cmd_buf.push_str(shell_quote_cli(cfg.dir))
+        cmd_buf.push_str(" web --foreground --no-open --no-daemon")
+        if lan { cmd_buf.push_str(" --lan") }
+        if explicit_port { cmd_buf.push_str(" --port ${port}") }
+        cmd_buf.push_str(" >>")
+        cmd_buf.push_str(shell_quote_cli(log_file))
+        cmd_buf.push_str(" 2>&1 </dev/null &")
+        let sh_line = (try cmd_buf.to_str()).ok() ?? ""
+        let sp = std.sys.command("/bin/sh")
+        std.sys.arg(mut sp, "-c")
+        std.sys.arg(mut sp, sh_line)
+        let _ = (try std.sys.Process.run_status(sp)).ok()
+
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while std.sys.Clock.now() < deadline {
+            if web.read_web_state(cfg.dir) is .Some(ws) {
+                if web.probe_web_server(ws) {
+                    let opened = if !no_open && !lan { open_browser_url(ws.url) } else { false }
+                    println("url:   ${ws.url}")
+                    println("state: ${if opened { "opened in your browser" } else { "running in background" }} (PID ${ws.pid})")
+                    if lan {
+                        if (try core.render_qr(ws.url)).ok() is .Some(qr) {
+                            println("")
+                            println(qr)
+                            println("\nScan from your phone on the same Wi-Fi.")
+                        }
+                    }
+                    println("the web app keeps running after you close this terminal (use `tork stop` to stop)")
+                    return 0
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.sys.Stdio.eprintln("tork: failed to start background web server (see ${log_file})")
+        return 1
+    }
+
+    // Foreground server mode (`--foreground` / `--fg` for systemd, Docker, or debugging)
+    let display_host = if lan { detect_lan_ipv4() ?? "0.0.0.0" } else { "127.0.0.1" }
+    let token = if lan { web.generate_lan_token() } else { "" }
+    let handler = web.Handler {
+        version: VERSION,
+        ui_html: web.load_ui_html(),
+        token,
+        config: cfg,
+        auto_open: !no_open && !lan,
+    }
+    if explicit_port {
+        try { handler.serve(port, lan, display_host)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("tork: failed to bind web UI port $port")
+                return 1
+            }
+        }
+        return 0
+    }
+    // Auto-fallback to next free port when default 47919 is already held (e.g. by a legacy session).
+    let try_ports: [u16; 7] = [port, port + 1, port + 2, port + 3, port + 4, port + 5, 0u16]
+    for p in try_ports {
+        let bound = try { handler.serve(p, lan, display_host)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if bound { return 0 }
+    }
+    std.sys.Stdio.eprintln("tork: failed to bind web UI port $port")
+    1
+}
+
+// --- watch ---
+
+priv fn run_watch(args: [str]) -> u8 needs { std.sys.Host } {
+    let cfg = config.load_read_only(default_config_dir())
+    let dir = if !args.is_empty() { args[0].clone() } else { cfg.watch_dir.clone() }
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork watch <dir> (or set watch_dir in ~/.tork/config.yaml)")
+        return 2
+    }
+    let hits = daemon.scan_watch_dir(dir)
+    if hits.is_empty() {
+        println("No new .torrent or .magnet files in $dir")
+        return 0
+    }
+    let st = (try config.State.load(cfg.state_path())).ok() ?? config.State.new()
+    for h in move hits {
+        println("Queued: ${h.title}")
+        st.upsert(config.StateEntry {
+            magnet: h.target,
+            name: h.title,
+            category: h.category,
+            download_dir: cfg.download_dir.clone(),
+        })
+    }
+    let _ = (try st.save(cfg.state_path())).ok()
+    0
+}
+
+// --- doctor ---
+
+priv fn run_doctor(args: [str]) -> u8 needs { std.sys.Host, http.HostLookup } {
+    let proxy_check = false
+    for a in args {
+        if a == "--proxy-check" { proxy_check = true }
+    }
+    let dir = default_config_dir()
+    let cfg = config.load_read_only(dir)
+    println("tork $VERSION doctor")
+    println("  config dir:    ${cfg.dir}")
+    println("  download dir:  ${cfg.download_dir}")
+    println("  updates mode:  ${cfg.updates_mode()}")
+    println("  storage mode:  ${cfg.storage_mode}")
+    println("  release asset: ${daemon.host_release_asset() ?? "unsupported"}")
+    println("  ffmpeg:        ${stream.find_ffmpeg() ?? "not found"}")
+    match stream.detect_player(cfg.player) {
+        .Some((name, bin)) => println("  video player:  $name ($bin)"),
+        .None => println("  video player:  none detected (iina/mpv/vlc)"),
+    }
+    let sock = daemon.ipc_socket_path(cfg.dir)
+    match daemon.ipc_call(sock, daemon.IpcRequest { op: "status", target: "lite" }) {
+        .Some(resp) => println("  daemon:        running (PID ${resp.pid}, v${resp.version}, ${resp.transfers.len()} active)"),
+        .None => {
+            let legacy = std.path.join(std.path.join(cfg.dir, "session"), "ui.sock")
+            if std.sys.Fs.exists(legacy) ?? false {
+                println("  daemon:        legacy v0.6.x Go session detected (run `tork stop` to migrate)")
+            } else {
+                println("  daemon:        not running")
+            }
+        }
+    }
+
+    match web.read_web_state(cfg.dir) {
+        .Some(ws) => {
+            if web.probe_web_server(ws) {
+                println("  web server:    running (${ws.url}, PID ${ws.pid})")
+            } else {
+                println("  web server:    not running")
+            }
+        }
+        .None => println("  web server:    not running"),
+    }
+
+    if cfg.proxy_socks5.is_empty() {
+        println("  proxy:         direct (none)")
+    } else {
+        match (try config.parse_proxy(cfg.proxy_socks5)).ok() {
+            .Some(pr) => {
+                println("  proxy:         ${pr.endpoint} (strict SOCKS5h)")
+                if proxy_check {
+                    match fetch.probe_socks5(pr) {
+                        .Ok(msg) => println("  proxy check:   ok — $msg"),
+                        .Err(msg) => {
+                            println("  proxy check:   FAILED — $msg")
+                            return 1
+                        }
+                    }
+                }
+            }
+            .None => {
+                println("  proxy:         INVALID")
+                return 1
+            }
+        }
+    }
+
+    match (try config.State.load(cfg.state_path())).ok() {
+        .Some(st) => println("  saved items:   ${st.entries.len()}"),
+        .None => {
+            println("  saved items:   ERROR reading state.json")
+            return 1
+        }
+    }
+    0
+}
+
+// --- full native Blood update (--check, --version, --rollback, --mode, self-swap) ---
+
+priv fn run_update(args: [str]) -> u8 needs { std.sys.Host, http.HostLookup, http.Client } {
+    let check_only = false
+    let rollback = false
+    let want_ver = ""
+    let set_mode = ""
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--check" {
+            check_only = true
+            i += 1
+        } else if a == "--rollback" {
+            rollback = true
+            i += 1
+        } else if a == "--version" && i + 1 < args.len() {
+            want_ver = args[i + 1].clone()
+            i += 2
+        } else if a == "--mode" && i + 1 < args.len() {
+            set_mode = core.to_ascii_lower(args[i + 1].trim())
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let dir = default_config_dir()
+    if !set_mode.is_empty() {
+        if set_mode != "auto" && set_mode != "notify" && set_mode != "off" {
+            std.sys.Stdio.eprintln("tork update: --mode must be auto, notify, or off")
+            return 2
+        }
+        match config.set_yaml_key(dir, "updates", set_mode) {
+            .Ok(_) => {
+                println("Set updates mode to $set_mode (${std.path.join(dir, "config.yaml")})")
+                return 0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("tork update: $msg")
+                return 1
+            }
+        }
+    }
+
+    let exe_path = (try std.sys.Process.self_path()).ok() ?? ""
+    let sock = daemon.ipc_socket_path(dir)
+    if rollback {
+        let was_running = daemon.ipc_call(sock, daemon.IpcRequest { op: "status", target: "lite" }) is .Some(r) && r.ok
+        if was_running {
+            let _ = daemon.ipc_call(sock, daemon.IpcRequest { op: "stop" })
+        }
+        try {
+            let ver = daemon.rollback_binary(exe_path)?
+            println("Rolled back $exe_path to $ver")
+            if was_running && daemon.ensure_daemon_running(exe_path, sock) {
+                println("Daemon restarted on $ver.")
+            }
+            return 0
+        } catch {
+            daemon.UpdateError { message } => {
+                std.sys.Stdio.eprintln("tork update: $message")
+                return 1
+            }
+        }
+    }
+
+    let cfg = config.load_read_only(dir)
+    if !validate_proxy_or_report(cfg) { return 1 }
+    let proxy = (try cfg.proxy_route()).ok() ?? config.ProxyRoute {}
+
+    let tag = if !want_ver.is_empty() {
+        if core.Version.parse(want_ver) is .Some(v) { v.tag() } else {
+            std.sys.Stdio.eprintln("tork update: invalid version '$want_ver'")
+            return 2
+        }
+    } else {
+        match fetch.latest_release_tag_via(proxy, "melqtx/tork") {
+            .Some(t) => t,
+            .None => {
+                std.sys.Stdio.eprintln("tork update: could not check latest release")
+                return 1
+            }
+        }
+    }
+
+    let cache = daemon.read_update_cache(dir)
+    cache.latest = tag.clone()
+    let _ = daemon.write_update_cache(dir, cache)
+
+    if check_only {
+        println("Current: $VERSION")
+        println("Latest:  $tag")
+        if core.is_newer_version(tag, VERSION) {
+            println("Update available: $tag (run `tork update`)")
+        } else {
+            println("Up to date.")
+        }
+        return 0
+    }
+
+    if want_ver.is_empty() && !core.is_newer_version(tag, VERSION) {
+        println("tork $VERSION is already up to date (latest: $tag).")
+        return 0
+    }
+
+    let .Some(asset) = daemon.host_release_asset() else {
+        std.sys.Stdio.eprintln("tork update: no prebuilt release archive for this platform")
+        return 1
+    }
+    let base = "https://github.com/melqtx/tork/releases/download/${tag}"
+    let sum_url = "${base}/${asset}.sha256"
+    let arc_url = "${base}/${asset}"
+
+    let .Some(sum_bytes) = fetch.fetch_bytes(proxy, sum_url) else {
+        std.sys.Stdio.eprintln("tork update: could not download checksum from $sum_url")
+        return 1
+    }
+    let sum_text = (try std.text.from_utf8(sum_bytes)).ok() ?? ""
+    let .Some(arc_bytes) = fetch.fetch_bytes(proxy, arc_url) else {
+        std.sys.Stdio.eprintln("tork update: could not download release archive from $arc_url")
+        return 1
+    }
+
+    let was_running = daemon.ipc_call(sock, daemon.IpcRequest { op: "status", target: "lite" }) is .Some(r) && r.ok
+    if was_running {
+        let _ = daemon.ipc_call(sock, daemon.IpcRequest { op: "stop" })
+    }
+    let _ = web.stop_web_server(dir)
+    let _ = daemon.stop_legacy_go_daemon(dir)
+
+    try {
+        let res = daemon.install_release_bytes(
+            daemon.UpdateSpec {
+                repo: "melqtx/tork",
+                tag,
+                current_version: VERSION,
+                config_dir: dir,
+                exe_path,
+            },
+            asset,
+            sum_text,
+            arc_bytes,
+        )?
+        println("Updated to ${res.version_output}")
+        println("Binary: ${res.executable} (backup: ${res.backup_binary})")
+        if !res.backup_state.is_empty() {
+            println("State:  backed up to ${res.backup_state}")
+        }
+        if was_running && daemon.ensure_daemon_running(res.executable, sock) {
+            println("Daemon restarted cleanly on ${res.version_output}.")
+        }
+        0
+    } catch {
+        daemon.UpdateError { message } => {
+            std.sys.Stdio.eprintln("tork update: $message")
+            1
+        }
+    }
+}

@@ -1,0 +1,324 @@
+/// Live peer inspection, piece-availability heatmap bucketing, and dynamic
+/// scrub-offset deadlines for streaming video playback.
+namespace engine
+
+@derive(Eq, Show)
+pub struct PeerSnapshot {
+    pub address: str
+    pub client: str
+    pub download_rate: u64
+    pub upload_rate: u64
+    pub seed: bool
+    pub encrypted: bool
+    pub choked: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TorrentFileInfo {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    pub verified: u64
+    pub priority: u8
+}
+
+/// Returns the file list, per-file verified bytes, and priorities (`0` = skipped,
+/// `4` = normal, `7` = top) for `id` once metadata is available.
+pub fn Engine.files(e: Engine, id: btorrent.TorrentId) -> Vec<TorrentFileInfo> fails { btorrent.Error } {
+    let st = e.session.status(id)?
+    if !st.has_metadata { return [] }
+    let layout = e.session.layout(id)?
+    let out: Vec<TorrentFileInfo> = Vec.with_capacity(layout.files.len())
+    for i in 0..layout.files.len() {
+        let f = layout.files[i]
+        if f.pad { continue }
+        let verified: u64 = 0
+        let prio: u8 = 4
+        if i < st.files.len() {
+            verified = st.files[i].verified
+            prio = st.files[i].priority.level
+        }
+        out.push(TorrentFileInfo {
+            index: i.to_u32(),
+            path: f.path.clone(),
+            size: f.size,
+            verified,
+            priority: prio,
+        })
+    }
+    out
+}
+
+/// Updates individual file priorities (`0` = skip / don't download, `1..=7` = priority).
+pub fn Engine.set_file_priority(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    file_index: u32,
+    level: u8,
+) needs { std.sys.Clock } fails { btorrent.Error } {
+    let clamped = if level > 7 { 7u8 } else { level }
+    e.session.set_file_priority(id, file_index, btorrent.Priority { level: clamped })?
+}
+
+@derive(Copy, Eq, Show)
+pub struct SeekTarget {
+    pub file_offset: u64
+    pub begin_piece: u32
+    pub end_piece: u32
+    pub piece_length: u64
+}
+
+/// Returns connected peers for `id` with client names, speeds, and flags.
+pub fn Engine.peers(e: Engine, id: btorrent.TorrentId) -> Vec<PeerSnapshot> fails { btorrent.Error } {
+    let raw = e.session.peers(id)?
+    let out: Vec<PeerSnapshot> = Vec.with_capacity(raw.len())
+    for p in raw {
+        out.push(PeerSnapshot {
+            address: std.text.show(p.address),
+            client: p.client.clone(),
+            download_rate: p.payload_download_rate,
+            upload_rate: p.payload_upload_rate,
+            seed: p.seed,
+            encrypted: p.encrypted,
+            choked: p.remote_choked,
+        })
+    }
+    out
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrackerInfo {
+    pub url: str
+    pub verified: bool
+    pub fails: u32
+    pub message: str
+    pub seeders: u32
+    pub leechers: u32
+}
+
+/// Returns live tracker announce status, failure counts, and last error/warning
+/// message for `id` so dead or rate-limited trackers are immediately visible.
+pub fn Engine.trackers(e: Engine, id: btorrent.TorrentId) -> Vec<TrackerInfo> fails { btorrent.Error } {
+    let raw = e.session.trackers(id)?
+    let out: Vec<TrackerInfo> = Vec.with_capacity(raw.len())
+    for tr in raw {
+        let fails: u32 = 0
+        let msg = ""
+        let seeders: u32 = 0
+        let leechers: u32 = 0
+        for ep in tr.endpoints {
+            if ep.v1.fails > fails { fails = ep.v1.fails }
+            if ep.v2.fails > fails { fails = ep.v2.fails }
+            if msg.is_empty() && !ep.v1.message.is_empty() { msg = ep.v1.message.clone() }
+            if msg.is_empty() && !ep.v2.message.is_empty() { msg = ep.v2.message.clone() }
+            if msg.is_empty() {
+                if ep.v1.error is .Some(err) { msg = err.message.clone() }
+            }
+            if ep.v1.complete is .Some(c) && c > seeders { seeders = c }
+            if ep.v1.incomplete is .Some(ic) && ic > leechers { leechers = ic }
+        }
+        out.push(TrackerInfo {
+            url: tr.tracker.url.clone(),
+            verified: tr.verified,
+            fails,
+            message: msg,
+            seeders,
+            leechers,
+        })
+    }
+    out
+}
+
+/// Resilient public fallback trackers injected ONLY for stalled non-private
+/// swarms (0 peers after 30s) when the original tracker is down or rate-limited.
+const FALLBACK_PUBLIC_TRACKERS: [str; 4] = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+]
+
+/// Rescues a stalled torrent (0 peers) by forcing an impatient urgent reannounce
+/// and, for public (non-private) torrents, injecting resilient fallback trackers.
+pub fn Engine.rescue_stalled_swarm(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    add_public_fallbacks: bool,
+) fails { btorrent.Error } {
+    if add_public_fallbacks {
+        let existing = (try e.session.trackers(id)).ok() ?? []
+        for url in FALLBACK_PUBLIC_TRACKERS {
+            let have = for tr in existing {
+                if tr.tracker.url == url { break true }
+            } else { false }
+            if !have {
+                let _ = (try e.session.add_tracker(id, btorrent.Tracker { url: url.clone(), tier: 2 })).ok()
+            }
+        }
+    }
+    e.session.reannounce(id, .None, true, true, 0)?
+}
+
+/// O(1) incremental piece-availability heatmap cache updated on `Alert.PieceFinished`
+/// instead of re-scanning thousands of bitfield pieces on every IPC `status` call.
+@derive(Eq, Show)
+pub struct PieceHeatmapCache {
+    pub total_pieces: u64 = 0
+    pub num_buckets: u64 = 32
+    pub bucket_span: Vec<u32> = []
+    pub bucket_have: Vec<u32> = []
+    pub levels: Vec<u8> = []
+    pub seen: Vec<bool> = []
+}
+
+/// Builds an initial `PieceHeatmapCache` from a torrent's current `Bitfield`.
+pub fn PieceHeatmapCache.from_bitfield(pieces: btorrent.Bitfield, buckets: u64) -> PieceHeatmapCache {
+    let n = if buckets == 0 { 32 } else { buckets }
+    let total = pieces.len()
+    let span_vec: Vec<u32> = Vec.with_capacity(n)
+    let have_vec: Vec<u32> = Vec.with_capacity(n)
+    let lvl_vec: Vec<u8> = Vec.with_capacity(n)
+    let seen_vec: Vec<bool> = Vec.with_capacity(total)
+
+    if total == 0 {
+        for _ in 0..n {
+            span_vec.push(0)
+            have_vec.push(0)
+            lvl_vec.push(0)
+        }
+        return PieceHeatmapCache {
+            total_pieces: 0,
+            num_buckets: n,
+            bucket_span: span_vec,
+            bucket_have: have_vec,
+            levels: lvl_vec,
+            seen: seen_vec,
+        }
+    }
+
+    for idx in 0..total {
+        seen_vec.push(pieces.has(idx))
+    }
+    for b in 0..n {
+        let start = (b * total) / n
+        let end = ((b + 1) * total) / n
+        let span = if end > start { end - start } else { 1 }
+        let have: u64 = 0
+        for idx in start..(start + span) {
+            if idx < total && seen_vec[idx] { have += 1 }
+        }
+        span_vec.push(span.to_u32())
+        have_vec.push(have.to_u32())
+        lvl_vec.push(bucket_density_level(have, span))
+    }
+    PieceHeatmapCache {
+        total_pieces: total,
+        num_buckets: n,
+        bucket_span: span_vec,
+        bucket_have: have_vec,
+        levels: lvl_vec,
+        seen: seen_vec,
+    }
+}
+
+/// Updates the cached heatmap in O(1) when a single piece finishes verification.
+pub fn PieceHeatmapCache.mark_piece(mut c: PieceHeatmapCache, piece: u32) -> bool {
+    let idx = piece.to_u64()
+    if c.total_pieces == 0 || idx >= c.total_pieces || idx >= c.seen.len() { return false }
+    if c.seen[idx] { return false }
+    c.seen[idx] = true
+    let b = (idx * c.num_buckets) / c.total_pieces
+    if b < c.bucket_have.len() {
+        let next_have = c.bucket_have[b] + 1
+        c.bucket_have[b] = next_have
+        c.levels[b] = bucket_density_level(next_have.to_u64(), c.bucket_span[b].to_u64())
+    }
+    true
+}
+
+priv fn bucket_density_level(have: u64, span: u64) -> u8 {
+    if have == 0 || span == 0 {
+        0
+    } else if have >= span {
+        4
+    } else {
+        let pct = (have * 100) / span
+        if pct >= 75 { 3 } else if pct >= 40 { 2 } else { 1 }
+    }
+}
+
+/// Compresses a torrent's verified piece bitfield into `buckets` fill levels
+/// from 0 (empty) to 4 (100% complete) for TUI and Web UI piece heatmaps.
+pub fn piece_bar_buckets(pieces: btorrent.Bitfield, buckets: u64) -> Vec<u8> {
+    let n = if buckets == 0 { 32 } else { buckets }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let total = pieces.len()
+    if total == 0 {
+        for _ in 0..n { out.push(0) }
+        return out
+    }
+    for b in 0..n {
+        let start = (b * total) / n
+        let end = ((b + 1) * total) / n
+        let span = if end > start { end - start } else { 1 }
+        let have: u64 = 0
+        for idx in start..(start + span) {
+            if idx < total && pieces.has(idx) { have += 1 }
+        }
+        out.push(bucket_density_level(have, span))
+    }
+    out
+}
+
+/// Renders piece-bar buckets (`0..4`) as a crisp UTF-8 density bar (`·░▒▓█`).
+pub fn render_piece_bar(buckets: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(buckets.len() * 3)
+    for b in buckets {
+        match b {
+            4 => out.push_str("█"),
+            3 => out.push_str("▓"),
+            2 => out.push_str("▒"),
+            1 => out.push_str("░"),
+            _ => out.push_str("·"),
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Dynamically reprioritizes pieces around a playback seek offset:
+///   - First ~4 MiB at `Priority.TOP` with tight 150ms deadlines
+///   - Next ~8 MiB at `READAHEAD_PRIORITY`
+pub fn Engine.seek_playback_offset(
+    mut e: Engine,
+    id: btorrent.TorrentId,
+    seek: SeekTarget,
+) needs { std.sys.Clock, std.sys.Fs } fails { btorrent.Error } {
+    if seek.end_piece <= seek.begin_piece { return }
+    let plen = if seek.piece_length == 0 { 1024 * 1024 } else { seek.piece_length }
+    let rel_piece = (seek.file_offset / plen).to_u32()
+    let focus_start = if seek.begin_piece + rel_piece < seek.end_piece {
+        seek.begin_piece + rel_piece
+    } else {
+        seek.end_piece - 1
+    }
+    let top_span = max_seek_u32(2, ((4 * 1024 * 1024) / plen).to_u32())
+    let ra_span = max_seek_u32(4, ((8 * 1024 * 1024) / plen).to_u32())
+    let top_end = min_seek_u32(seek.end_piece, focus_start + top_span)
+    let ra_end = min_seek_u32(seek.end_piece, top_end + ra_span)
+
+    let changes: Vec<(u32, btorrent.Priority)> = []
+    let p = focus_start
+    while p < ra_end {
+        changes.push((p, if p < top_end { btorrent.Priority.TOP } else { READAHEAD_PRIORITY }))
+        p += 1
+    }
+    e.session.set_piece_priorities(id, changes)?
+    let d = focus_start
+    while d < top_end {
+        e.session.set_piece_deadline(id, d, 150_000_000)?
+        d += 1
+    }
+}
+
+priv fn min_seek_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn max_seek_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }

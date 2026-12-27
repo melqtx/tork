@@ -1,0 +1,427 @@
+/// Multi-indexer HTTP/HTTPS search providers and concurrent fan-out aggregator.
+/// Mirrors internal/provider/{knaben,yts,piratebay}.go and internal/aggregator.
+namespace fetch
+
+const USER_AGENT: str = "tork/0.7"
+const ZERO_HASH_40: str = "0000000000000000000000000000000000000000"
+
+pub const KNABEN_API_URL: str = "https://api.knaben.org/v1"
+pub const YTS_BASE_URL: str = "https://movies-api.accel.li"
+pub const TPB_BASE_URL: str = "https://apibay.org"
+
+@derive(Eq, Show)
+pub struct SourceOutcome {
+    pub provider: str
+    pub count: u64
+    pub error: str
+}
+
+@derive(Show)
+pub struct SearchSummary {
+    pub results: Vec<search.ScoredResult>
+    pub outcomes: Vec<SourceOutcome>
+}
+
+/// Percent-encodes a query string with `%20` for spaces (required by APIBay and
+/// accepted cleanly by YTS and standard HTTP endpoints).
+pub fn url_encode_space(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let unreserved = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if unreserved {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 0x0F))
+        }
+    }
+    (try out.to_str()).ok() ?? raw.clone()
+}
+
+/// Strips release/encoding tokens from a query before sending it to YTS,
+/// matching internal/provider/yts.go `cleanYTSQuery`.
+pub fn clean_yts_query(raw: str) -> str {
+    let normalized = raw.replace(":", " ")
+    let kept: Vec<str> = []
+    let all: Vec<str> = []
+    for part in normalized.split(" ") {
+        let word = part.trim()
+        if word.is_empty() { continue }
+        all.push(word.clone())
+        let norm = core.to_ascii_lower(trim_tag_punct(word))
+        if !is_yts_tech_tag(norm) {
+            kept.push(word)
+        }
+    }
+    if kept.is_empty() {
+        std.text.join(all, " ")
+    } else {
+        std.text.join(kept, " ")
+    }
+}
+
+/// Builds a standard v1 magnet URI from an infohash and optional display name.
+pub fn build_magnet(hash: str, title: str) -> str {
+    let h = core.to_ascii_lower(hash.trim())
+    let base = "magnet:?xt=urn:btih:$h"
+    if !title.trim().is_empty() {
+        base.push("&dn=")
+        base.push(url_encode_space(title.trim()))
+    }
+    base.push("&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce")
+    base.push("&tr=udp%3A%2F%2Fopen.stealth.si%3A80%2Fannounce")
+    base.push("&tr=udp%3A%2F%2Ftracker.torrent.eu.org%3A451%2Fannounce")
+    base
+}
+
+// --- Knaben JSON v1 ---
+
+@derive(std.Json)
+struct KnabenReq {
+    query: str
+    size: i64
+    order_by: str
+    order_direction: str
+}
+
+/// Builds the HTTP POST request for Knaben's JSON v1 metasearch endpoint.
+pub fn knaben_request(query: str, endpoint: str = KNABEN_API_URL) -> http.ClientRequest {
+    let payload = std.json.encode(KnabenReq {
+        query: query.trim(),
+        size: 80,
+        order_by: "seeders",
+        order_direction: "desc",
+    })
+    let req = http.ClientRequest.post(endpoint)
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout { connect_ms: 3_500, headers_ms: 5_000, total_ms: 7_000, idle_ms: 5_000 })
+    let req = (try req.with_header("User-Agent", USER_AGENT)).ok() ?? http.ClientRequest.post(endpoint)
+    (try req.with_header("Accept", "application/json")).ok() ?? http.ClientRequest.post(endpoint)
+}
+
+/// Decodes a Knaben JSON v1 response body into normalized `search.Result` items.
+pub fn parse_knaben_json(body: str) -> Vec<search.Result> {
+    let out: Vec<search.Result> = []
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw)
+    let hits = try { root.field("hits")? } catch { std.json.Bad { .. } => return out }
+    let idx: u64 = 0
+    loop {
+        let item = try { hits.index(idx)? } catch { std.json.Bad { .. } => break }
+        idx += 1
+        let title = json_str(item, "title")
+        let hash = core.to_ascii_lower(json_str(item, "hash"))
+        let magnet = json_str(item, "magnetUrl")
+        if title.is_empty() || (hash.is_empty() && magnet.is_empty()) { continue }
+        if magnet.is_empty() && !hash.is_empty() {
+            magnet = build_magnet(hash, title)
+        }
+        let seeders = json_i64(item, "seeders")
+        let leechers = json_i64(item, "peers")
+        let bytes = json_u64(item, "bytes")
+        out.push(search.Result {
+            title,
+            info_hash: hash,
+            magnet,
+            size: bytes,
+            seeders,
+            leechers,
+            known_seeders: true,
+            known_leechers: true,
+            provider: "knaben",
+        })
+    }
+    out
+}
+
+// --- YTS JSON v2 ---
+
+/// Builds the HTTP GET request for YTS movie search.
+pub fn yts_request(query: str, base_url: str = YTS_BASE_URL) -> http.ClientRequest {
+    let cleaned = clean_yts_query(query)
+    let url = "${base_url}/api/v2/list_movies.json?query_term=${url_encode_space(cleaned)}&limit=50"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 3_000, headers_ms: 4_500, total_ms: 6_000, idle_ms: 4_500 })
+    (try req.with_header("User-Agent", USER_AGENT)).ok() ?? http.ClientRequest.get(url)
+}
+
+/// Decodes a YTS `list_movies.json` response body into `search.Result` items.
+pub fn parse_yts_json(body: str) -> Vec<search.Result> {
+    let out: Vec<search.Result> = []
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw)
+    let data = try { root.field("data")? } catch { std.json.Bad { .. } => return out }
+    let movies = try { data.field("movies")? } catch { std.json.Bad { .. } => return out }
+    let m_idx: u64 = 0
+    loop {
+        let movie = try { movies.index(m_idx)? } catch { std.json.Bad { .. } => break }
+        m_idx += 1
+        let base_title = json_str(movie, "title_long")
+        if base_title.is_empty() { continue }
+        let torrents = try { movie.field("torrents")? } catch { std.json.Bad { .. } => continue }
+        let t_idx: u64 = 0
+        loop {
+            let tor = try { torrents.index(t_idx)? } catch { std.json.Bad { .. } => break }
+            t_idx += 1
+            let hash = core.to_ascii_lower(json_str(tor, "hash"))
+            if hash.is_empty() { continue }
+            let quality = json_str(tor, "quality")
+            let title = if quality.is_empty() { "${base_title}" } else { "${base_title} [${quality}] [YTS]" }
+            let size = json_u64(tor, "size_bytes")
+            let seeders = json_i64(tor, "seeds")
+            let leechers = json_i64(tor, "peers")
+            let magnet = build_magnet(hash, title)
+            out.push(search.Result {
+                title,
+                info_hash: hash,
+                magnet,
+                size,
+                seeders,
+                leechers,
+                known_seeders: true,
+                known_leechers: true,
+                provider: "yts",
+                category: "movies",
+            })
+        }
+    }
+    out
+}
+
+// --- The Pirate Bay / APIBay ---
+
+/// Builds the HTTP GET request for APIBay search.
+pub fn tpb_request(query: str, base_url: str = TPB_BASE_URL) -> http.ClientRequest {
+    let q = query.trim()
+    let path = if q.is_empty() {
+        "/precompiled/data_top100_all.json"
+    } else {
+        "/q.php?q=${url_encode_space(q)}"
+    }
+    let url = "${base_url}${path}"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 3_500, headers_ms: 5_000, total_ms: 7_000, idle_ms: 5_000 })
+    (try req.with_header("User-Agent", USER_AGENT)).ok() ?? http.ClientRequest.get(url)
+}
+
+/// Decodes an APIBay JSON array response into `search.Result` items.
+pub fn parse_tpb_json(body: str) -> Vec<search.Result> {
+    let out: Vec<search.Result> = []
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw)
+    let idx: u64 = 0
+    loop {
+        let item = try { root.index(idx)? } catch { std.json.Bad { .. } => break }
+        idx += 1
+        let hash = core.to_ascii_lower(json_str(item, "info_hash"))
+        let name = json_str(item, "name")
+        if hash.is_empty() || hash == ZERO_HASH_40 || name.is_empty() { continue }
+        let seeders = json_i64(item, "seeders")
+        let leechers = json_i64(item, "leechers")
+        let size = json_u64(item, "size")
+        let status = core.to_ascii_lower(json_str(item, "status"))
+        let trusted = status == "vip" || status == "trusted"
+        let magnet = build_magnet(hash, name)
+        out.push(search.Result {
+            title: name,
+            info_hash: hash,
+            magnet,
+            size,
+            seeders,
+            leechers,
+            known_seeders: true,
+            known_leechers: true,
+            provider: "tpb",
+            trusted,
+        })
+    }
+    out
+}
+
+/// Queries Knaben, Nyaa, TPB, and hedged live YTS mirrors (`movies-api.accel.li`
+/// + `yts.rs`) in ONE single concurrent wave (`http.Client.execute_all`) —
+/// eliminating serial DNS-blocked mirror stalls — then deduplicates and ranks hits.
+pub fn search_all(query: str, weights: core.RankingWeights) -> SearchSummary needs { http.Client } {
+    let reqs: Vec<http.ClientRequest> = [
+        knaben_request(query),
+        nyaa_request(query),
+        tpb_request(query),
+        yts_request(query, "https://movies-api.accel.li"),
+        yts_request(query, "https://yts.rs"),
+    ]
+    let responses = http.Client.execute_all(reqs, 5)
+
+    let all: Vec<search.Result> = []
+    let outcomes: Vec<SourceOutcome> = []
+    let names: [str; 5] = ["knaben", "nyaa", "tpb", "yts", "yts"]
+    let yts_done = false
+    let yts_err = ""
+
+    for i in 0..responses.len() {
+        let prov = names[i].clone()
+        match responses[i] {
+            .Err(err) => {
+                if i >= 3 {
+                    if yts_err.is_empty() { yts_err = http.ClientError.describe(err) }
+                } else {
+                    outcomes.push(SourceOutcome {
+                        provider: prov,
+                        count: 0,
+                        error: http.ClientError.describe(err),
+                    })
+                }
+            }
+            .Ok(resp) => {
+                if !resp.is_ok() {
+                    if i >= 3 {
+                        if yts_err.is_empty() { yts_err = "HTTP error" }
+                    } else {
+                        outcomes.push(SourceOutcome {
+                            provider: prov,
+                            count: 0,
+                            error: "HTTP error",
+                        })
+                    }
+                    continue
+                }
+                if i >= 3 && yts_done { continue }
+                match (try resp.text()).ok() {
+                    .None => {
+                        if i >= 3 {
+                            if yts_err.is_empty() { yts_err = "unreadable body" }
+                        } else {
+                            outcomes.push(SourceOutcome {
+                                provider: prov,
+                                count: 0,
+                                error: "unreadable body",
+                            })
+                        }
+                    }
+                    .Some(body) => {
+                        let parsed = match i {
+                            0 => parse_knaben_json(body),
+                            1 => parse_nyaa_rss(body),
+                            2 => parse_tpb_json(body),
+                            _ => {
+                                yts_done = true
+                                parse_yts_json(body)
+                            }
+                        }
+                        outcomes.push(SourceOutcome {
+                            provider: prov,
+                            count: parsed.len(),
+                            error: "",
+                        })
+                        for r in move parsed {
+                            all.push(move r)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !yts_done {
+        outcomes.push(SourceOutcome { provider: "yts", count: 0, error: yts_err })
+    }
+
+    let ranked = search.rank_results(query, move all, weights)
+    SearchSummary { results: move ranked, outcomes: move outcomes }
+}
+
+/// Checks the disk SWR cache first (unless `fresh` is true); on miss runs
+/// `search_all` and stores the results for instant subsequent queries.
+pub fn search_cached(
+    config_dir: str,
+    query: str,
+    weights: core.RankingWeights,
+    fresh: bool,
+) -> SearchSummary needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    let now_secs = (std.sys.Clock.now() / 1_000_000_000).to_i64()
+    if !fresh {
+        if cache_lookup(config_dir, query, now_secs, weights) is .Some(hit) {
+            return hit
+        }
+    }
+    let summary = search_all(query, weights)
+    cache_store(config_dir, query, now_secs, summary.results)
+    summary
+}
+
+/// Checks GitHub's `/releases/latest` redirect for `repo` without touching the
+/// rate-limited GitHub REST API.
+pub fn latest_release_tag(repo: str = "melqtx/tork") -> Option<str> needs { http.Client } {
+    let url = "https://github.com/${repo}/releases/latest"
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+    let req = (try req.with_header("User-Agent", USER_AGENT)).ok() ?? http.ClientRequest.get(url)
+    let resp = (try http.Client.execute(req)).ok()?
+    let loc = resp.header("location")?
+    core.tag_from_redirect(loc)
+}
+
+// --- JSON cursor helpers (tolerate both numeric and string-encoded counts) ---
+
+priv fn json_str(c: std.json.Cursor, key: str) -> str {
+    let opt: Option<str> = try { .Some(c.field(key)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+    opt ?? ""
+}
+
+priv fn json_i64(c: std.json.Cursor, key: str) -> i64 {
+    try {
+        let f = c.field(key)?
+        try { f.as_i64()? } catch {
+            std.json.Bad { .. } => {
+                let s = f.as_str()?
+                (try std.num.parse_i64(s.trim())).ok() ?? 0
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => 0,
+    }
+}
+
+priv fn json_u64(c: std.json.Cursor, key: str) -> u64 {
+    try {
+        let f = c.field(key)?
+        try { f.as_u64()? } catch {
+            std.json.Bad { .. } => {
+                let s = f.as_str()?
+                (try std.num.parse_u64(s.trim())).ok() ?? 0
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => 0,
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn trim_tag_punct(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && is_tag_punct(s.byte(start)) { start += 1 }
+    while end > start && is_tag_punct(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn is_tag_punct(b: u8) -> bool {
+    b == '[' || b == ']' || b == '(' || b == ')' || b == '.' || b == '_' || b == '-'
+}
+
+priv fn is_yts_tech_tag(norm: str) -> bool {
+    match norm {
+        "2160p" | "1080p" | "720p" | "480p" | "4k" | "uhd"
+        | "x265" | "x264" | "h265" | "h264" | "hevc" | "avc"
+        | "bluray" | "blu-ray" | "brrip" | "bdrip" | "remux"
+        | "web-dl" | "webdl" | "webrip"
+        | "hdr" | "hdr10" | "hdr10+" | "dv"
+        | "atmos" | "dts" | "aac" | "10bit" => true,
+        _ => false,
+    }
+}

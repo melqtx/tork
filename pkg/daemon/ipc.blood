@@ -1,0 +1,232 @@
+/// UNIX-domain-socket JSON RPC protocol allowing CLI, TUI, and Web UI to share
+/// one persistent live btorrent session without lock collisions.
+namespace daemon
+
+pub const SOCKET_NAME: str = "blood.sock"
+const MAX_IPC_FRAME_BYTES: u64 = 1024 * 1024
+
+@derive(Eq, Show, std.Json)
+pub struct IpcRequest {
+    pub op: str
+    pub target: str = ""
+    pub title: str = ""
+    pub category: str = ""
+    pub save_path: str = ""
+    pub hash: str = ""
+    pub down_limit: i64 = -1
+    pub up_limit: i64 = -1
+    pub file_index: i64 = -1
+    pub file_priority: i64 = -1
+    pub range_start: u64 = 0
+    pub range_len: u64 = 0
+    pub delete_files: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcFile {
+    pub index: u32
+    pub path: str
+    pub size: u64
+    pub verified: u64
+    pub priority: u8
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcPeer {
+    pub address: str
+    pub client: str
+    pub download_rate: u64
+    pub upload_rate: u64
+    pub seed: bool
+    pub encrypted: bool
+    pub choked: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcTransfer {
+    pub info_hash: str
+    pub name: str
+    pub magnet: str
+    pub state: str
+    pub progress_ppm: u32
+    pub total_done: u64
+    pub total_wanted: u64
+    pub download_rate: u64
+    pub upload_rate: u64
+    pub peers: u32
+    pub seeds: u32
+    pub paused: bool
+    pub save_path: str
+    pub category: str = ""
+    pub tracker_error: str = ""
+    pub piece_bar: Vec<u8> = []
+    pub peers_list: Vec<IpcPeer> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IpcResponse {
+    pub ok: bool
+    pub message: str = ""
+    pub pid: u32 = 0
+    pub version: str = ""
+    pub dht_nodes: i64 = 0
+    pub down_limit: i64 = 0
+    pub up_limit: i64 = 0
+    pub transfers: Vec<IpcTransfer> = []
+    pub files: Vec<IpcFile> = []
+    pub info_hash: str = ""
+    pub save_path: str = ""
+    pub file_index: i64 = -1
+    pub file_path: str = ""
+    pub file_size: u64 = 0
+    pub ready_bytes: u64 = 0
+    pub sub_path: str = ""
+}
+
+/// Returns the UNIX socket path `<config_dir>/session/blood.sock`.
+pub fn ipc_socket_path(config_dir: str) -> str {
+    std.path.join(std.path.join(config_dir, "session"), SOCKET_NAME)
+}
+
+/// Sends one JSON RPC request over a connected UNIX socket fd and reads the
+/// matching JSON RPC response.
+pub fn ipc_roundtrip_fd(fd: std.os.Fd, req: IpcRequest) -> Option<IpcResponse> needs { std.sys.Net } {
+    let payload = "${std.json.encode(req)}\n"
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str(payload))).ok()?
+    let _ = (try std.sys.Net.shutdown_write(fd)).ok()
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let n = (try std.sys.Net.recv_upto(fd, mut rx, 65536)).ok() ?? 0
+        if n == 0 || rx.len() >= MAX_IPC_FRAME_BYTES { break }
+    }
+    let text = (try rx.to_str()).ok()?
+    (try std.json.decode<IpcResponse>(text.trim())).ok()
+}
+
+/// Reads one newline-terminated or EOF-terminated JSON RPC request from `fd`
+/// with a strict non-blocking deadline (2s) so slowloris or half-open clients
+/// can never stall daemon IPC workers.
+pub fn ipc_read_request(fd: std.os.Fd) -> Option<IpcRequest> needs { std.sys.Net, std.sys.Clock } {
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    let rx = std.bytes.Bytes.with_capacity(1024)
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        match (try std.sys.Net.recv_upto(fd, mut rx, 16384)) {
+            .Ok(0) => break,
+            .Ok(_) => {
+                if rx.len() >= MAX_IPC_FRAME_BYTES { return .None }
+                let v = rx.view_of()
+                let has_nl = for idx in 0..v.len() {
+                    if v[idx] == '\n' { break true }
+                } else { false }
+                if has_nl { break }
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline { return .None }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if rx.is_empty() { return .None }
+    let text = (try rx.to_str()).ok()?
+    (try std.json.decode<IpcRequest>(text.trim())).ok()
+}
+
+/// Writes a pre-encoded newline-terminated JSON line directly to `fd` with zero
+/// re-serialization overhead (used by the lock-free status snapshot cache).
+pub fn ipc_write_raw_json(fd: std.os.Fd, json_line: str) -> bool needs { std.sys.Net } {
+    let _ = (try std.sys.Net.set_nonblocking(fd, false)).ok()
+    let ok = (try std.sys.Net.send(fd, std.bytes.of_str(json_line))).is_ok()
+    let _ = (try std.sys.Net.shutdown_write(fd)).ok()
+    ok
+}
+
+/// Writes one JSON RPC response to `fd`.
+pub fn ipc_write_response(fd: std.os.Fd, resp: IpcResponse) -> bool needs { std.sys.Net } {
+    ipc_write_raw_json(fd, "${std.json.encode(resp)}\n")
+}
+
+/// Connects to the running daemon socket at `socket_path` and executes `req`.
+pub fn ipc_call(socket_path: str, req: IpcRequest) -> Option<IpcResponse> needs { std.sys.Unix, std.sys.Net } {
+    let fd = (try std.sys.Unix.connect(socket_path)).ok()?
+    defer std.sys.Net.close_quiet(move fd)
+    ipc_roundtrip_fd(fd, req)
+}
+
+/// Ensures a background `tork-blood daemon` is listening on `socket_path`,
+/// spawning it detached via `/bin/sh -c "nohup ... >/dev/null 2>&1 </dev/null &"`
+/// if not yet running and waiting briefly until the socket answers `status`.
+pub fn ensure_daemon_running(
+    exe_path: str,
+    socket_path: str,
+    config_dir: str = "",
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock } {
+    if ipc_call(socket_path, IpcRequest { op: "status" }) is .Some(r) {
+        if r.ok { return true }
+    }
+    if exe_path.trim().is_empty() { return false }
+    let quoted = shell_quote(exe_path)
+    let cfg_flag = if config_dir.trim().is_empty() {
+        ""
+    } else {
+        " --config-dir ${shell_quote(config_dir)}"
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "nohup ${quoted}${cfg_flag} daemon >/dev/null 2>&1 </dev/null &")
+    let _ = (try std.sys.Process.run_status(cmd)).ok()
+
+    let start = std.sys.Clock.now()
+    let max_wait: u64 = 2_500_000_000
+    loop {
+        if ipc_call(socket_path, IpcRequest { op: "status" }) is .Some(r) {
+            if r.ok { return true }
+        }
+        if std.sys.Clock.now() - start >= max_wait { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    false
+}
+
+/// Detects a legacy Go (`v0.6.x`) background session listening on
+/// `<config_dir>/session/ui.sock` and sends its native v2 framed `stop` control
+/// request so it checkpoints `state.json` and exits before the Blood engine starts.
+/// Returns `true` if a live legacy Go daemon was contacted and stopped.
+pub fn stop_legacy_go_daemon(
+    config_dir: str,
+) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let legacy_sock = std.path.join(std.path.join(config_dir, "session"), "ui.sock")
+    if !(std.sys.Fs.exists(legacy_sock) ?? false) { return false }
+    let .Some(fd) = (try std.sys.Unix.connect(legacy_sock)).ok() else {
+        // Stale socket left over from an old Go crash — remove quietly.
+        let _ = (try std.sys.Fs.remove(legacy_sock)).ok()
+        return false
+    }
+    let body = "{\"Version\":2,\"Type\":\"stop\"}"
+    let frame = std.bytes.Bytes.with_capacity(5 + body.len())
+    frame.push_byte(1u8) // wireKindJSON
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_str(body)
+    let _ = (try std.sys.Net.send(fd, frame.view_of())).ok()
+    let _ = (try std.sys.Net.shutdown_write(fd)).ok()
+    let rx = std.bytes.Bytes.with_capacity(512)
+    let _ = (try std.sys.Net.recv_upto(fd, mut rx, 4096)).ok()
+    std.sys.Net.close_quiet(move fd)
+
+    // Wait up to 3s for the Go daemon to finish its final checkpoint and unlink ui.sock.
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < deadline {
+        match (try std.sys.Unix.connect(legacy_sock)).ok() {
+            .Some(probe) => {
+                std.sys.Net.close_quiet(move probe)
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            .None => return true,
+        }
+    }
+    true
+}

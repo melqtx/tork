@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/melqtx/tork/internal/session"
 	"github.com/melqtx/tork/internal/state"
 	"github.com/melqtx/tork/internal/tui"
+	"github.com/melqtx/tork/internal/updater"
 	"github.com/muesli/termenv"
 )
 
@@ -154,6 +156,10 @@ func startSessionDaemon(cfg *config.Config, evil bool) error {
 	if err != nil {
 		return err
 	}
+	return startSessionDaemonExe(exe, cfg, evil)
+}
+
+func startSessionDaemonExe(exe string, cfg *config.Config, evil bool) error {
 	args := []string{"_session", "--config-dir", cfg.Dir(), "--download-dir", cfg.DownloadDir}
 	if evil {
 		args = append(args, "--evil")
@@ -213,10 +219,19 @@ func runSessionDaemon(args []string) error {
 	}
 	// Register cleanup before engine.New so on shutdown the socket and lock
 	// stay owned until eng.Close() releases the piece database.
+	var restartAfterUpdate atomic.Bool
 	var cleanup func()
 	defer func() {
 		if cleanup != nil {
 			cleanup()
+		}
+		if restartAfterUpdate.Load() {
+			if exe, exeErr := os.Executable(); exeErr == nil {
+				if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil {
+					exe = resolved
+				}
+				_ = startSessionDaemonExe(exe, cfg, *evil)
+			}
 		}
 	}()
 	legacyDir := cfg.DownloadDir
@@ -269,7 +284,7 @@ func runSessionDaemon(args []string) error {
 		return err
 	}
 	cleanup = cleanupFn
-	apiHandlers, closeAPIStream := buildDaemonAPI(cfg, eng, st)
+	apiHandlers, closeAPIStream, isPlaying := buildDaemonAPI(cfg, eng, st)
 	defer closeAPIStream()
 	stopAutomation := automation.Start(ctx, cfg, func(aCtx context.Context, target, _, category string) error {
 		_, err := apiHandlers.Add(aCtx, session.APIAddRequest{Target: target, Category: category})
@@ -280,6 +295,11 @@ func runSessionDaemon(args []string) error {
 	if apiErr == nil {
 		defer stopAPI()
 	}
+	stopUpdater := startAutoUpdater(ctx, cfg, isPlaying, func() {
+		restartAfterUpdate.Store(true)
+		stop()
+	})
+	defer stopUpdater()
 	return session.Serve(ctx, ln, app, hooks)
 }
 
@@ -318,6 +338,9 @@ func runSessionControl(op string, args []string) error {
 	}
 	if op == "status" {
 		fmt.Printf("Background session running (PID %d) · %s\n", frame.PID, frame.Info)
+		if st := updater.ReadCheckedState(cfg.Dir()); updater.Newer(st.Latest, resolveVersion()) {
+			fmt.Printf("Update available: %s (current: %s) · run `tork update`\n", st.Latest, resolveVersion())
+		}
 		return nil
 	}
 	// Serve holds the stop reply until program shutdown and checkpoint finish;

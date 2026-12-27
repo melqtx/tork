@@ -1,0 +1,70 @@
+/// Category normalization and download folder organization rules.
+/// Mirrors internal/config/organization.go.
+namespace config
+
+@derive(Eq, Show)
+pub struct OrganizationError { pub message: str }
+
+@derive(Eq, Show)
+pub struct Organization {
+    pub enabled: bool = true
+    pub folders: Map<str, str> = Map.new()
+}
+
+/// Normalizes a provider category label into one of tork's canonical buckets.
+pub fn normalize_category(raw: str) -> str {
+    let s = core.to_ascii_lower(raw.trim())
+    match s {
+        "movie" | "movies" | "film" | "films" => "movies",
+        "tv" | "television" | "series" | "shows" => "tv",
+        "anime" => "anime",
+        "music" | "audio" | "flac" => "music",
+        "game" | "games" | "gaming" => "games",
+        "app" | "apps" | "software" | "applications" => "software",
+        "book" | "books" | "ebooks" | "ebook" => "books",
+        "linux" | "iso" | "isos" => "linux",
+        _ => "",
+    }
+}
+
+/// Validates that a category folder stays strictly inside `download_dir`.
+pub fn validate_category_folder(folder: str) fails { OrganizationError } {
+    let trimmed = folder.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        fail OrganizationError { message: "folder must be a relative path inside download_dir" }
+    }
+    if trimmed.starts_with("/") || trimmed.contains("\\") || trimmed.contains(":") {
+        fail OrganizationError { message: "folder must be a relative path inside download_dir" }
+    }
+    for i in 0..folder.len() {
+        let b = folder.byte(i)
+        if b < 32 || b == 127 {
+            fail OrganizationError { message: "folder must not contain control characters" }
+        }
+    }
+    for part in trimmed.split("/") {
+        if part == ".." || part == "." {
+            fail OrganizationError { message: "folder must not contain parent-directory components" }
+        }
+    }
+}
+
+/// Resolves the target download directory for a category under `base_dir`.
+pub fn Organization.resolve_dir(o: Organization, base_dir: str, raw_category: str) -> str fails { OrganizationError } {
+    if !o.enabled { return base_dir.clone() }
+    let trimmed = raw_category.trim()
+    if trimmed.is_empty() { return base_dir.clone() }
+
+    // Check custom folder mapping first (exact or lowercase match).
+    if o.folders.lookup(trimmed) is .Some(mapped) {
+        validate_category_folder(mapped)?
+        return std.path.join(base_dir, mapped)
+    }
+    let norm = normalize_category(trimmed)
+    if norm.is_empty() { return base_dir.clone() }
+    if o.folders.lookup(norm) is .Some(mapped) {
+        validate_category_folder(mapped)?
+        return std.path.join(base_dir, mapped)
+    }
+    std.path.join(base_dir, norm)
+}

@@ -1,0 +1,3 @@
+[submodule "vendor/btorrent"]
+	path = third_party/btorrent
+	url = https://github.com/nexxeln/btorrent.git

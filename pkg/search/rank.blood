@@ -1,0 +1,228 @@
+/// Multi-source result deduplication, noise classification, and quality/swarm scoring.
+/// Mirrors internal/rank/score.go, internal/rank/noise.go, and provider.MergeAll.
+namespace search
+
+const LN10: f64 = 2.302585092994046
+const LN2: f64 = 0.6931471805599453
+const UNKNOWN_SEEDERS_PENALTY: f64 = 12.0
+
+@derive(Eq, Show)
+pub struct Result {
+    pub title: str
+    pub info_hash: str
+    pub magnet: str
+    pub size: u64 = 0
+    pub seeders: i64 = 0
+    pub leechers: i64 = 0
+    pub known_seeders: bool = true
+    pub known_leechers: bool = true
+    pub provider: str = ""
+    pub category: str = ""
+    pub trusted: bool = false
+    pub also_on: Vec<str> = []
+}
+
+@derive(Show)
+pub struct ScoredResult {
+    pub result: Result
+    pub tags: Tags
+    pub score: f64
+    pub noise: Vec<str>
+}
+
+/// Scores a torrent result. Higher is better. Dead swarms (0 seeders) and CAM
+/// rips are strongly penalized so healthy, clean releases always rise to the top.
+pub fn score_result(r: Result, t: Tags, w: core.RankingWeights) -> f64 {
+    let seeders: f64 = if r.seeders > 0 { r.seeders.to_f64() } else { 0.0 }
+    let leechers: f64 = if r.leechers > 0 { r.leechers.to_f64() } else { 0.0 }
+
+    let score = w.seeders * log10(1.0 + seeders)
+    if r.known_seeders && r.known_leechers {
+        score += w.health * seeders / (seeders + leechers + 1.0)
+    }
+    score += w.quality * quality_boost(t)
+    score += w.trusted * trust_boost(r)
+    if !r.also_on.is_empty() {
+        score += 5.0 * log2(1.0 + r.also_on.len().to_f64())
+    }
+    if r.known_seeders {
+        score -= dead_penalty(r.seeders, w)
+    } else {
+        score -= UNKNOWN_SEEDERS_PENALTY
+    }
+    score
+}
+
+/// Explains why a result is likely noisy relative to `query`.
+/// A language tag (e.g. "hindi") is NOT flagged when the user explicitly queried it.
+pub fn noise_reasons(query: str, title: str, t: Tags, seeders: i64, known_seeders: bool) -> Vec<str> {
+    let reasons: Vec<str> = []
+    if seeders <= 0 && known_seeders {
+        reasons.push("zero seed")
+    }
+    if t.source == .Cam {
+        reasons.push("cam")
+    }
+
+    let q_low = core.to_ascii_lower(query)
+    let toks = scan_tokens(title)
+    let count = toks.len()
+
+    let is_soundtrack = false
+    let is_real_story = false
+    let lang_hits: Vec<str> = []
+
+    for i in 0..count {
+        let low = core.to_ascii_lower(toks[i].text)
+        let next = if i + 1 < count { core.to_ascii_lower(toks[i + 1].text) } else { "" }
+        let next2 = if i + 2 < count { core.to_ascii_lower(toks[i + 2].text) } else { "" }
+
+        match low {
+            "soundtrack" | "ost" => is_soundtrack = true,
+            "original" => if next == "score" { is_soundtrack = true },
+            "real" | "true" => if next == "story" { is_real_story = true },
+            "making" => if next == "of" { is_real_story = true },
+            "behind" => if next == "the" && next2 == "scenes" { is_real_story = true },
+            "dubbed" | "hindi" | "vostfr" | "latino" | "castellano" | "ita" => lang_hits.push(low),
+            _ => (),
+        }
+    }
+
+    if is_soundtrack && !q_low.contains("soundtrack") && !q_low.contains("ost") && !q_low.contains("score") {
+        reasons.push("soundtrack")
+    }
+    if is_real_story && !q_low.contains("real story") && !q_low.contains("true story")
+        && !q_low.contains("making of") && !q_low.contains("behind the scenes") {
+        reasons.push("real story")
+    }
+    if !lang_hits.is_empty() {
+        let requested = for hit in lang_hits {
+            if q_low.contains(hit) { break true }
+        } else { false }
+        if !requested {
+            reasons.push("language variant")
+        }
+    }
+    reasons
+}
+
+/// Deduplicates results that share an infohash across multiple providers,
+/// keeping the highest reported seeder count and combining provider badges.
+pub fn merge_results(move items: Vec<Result>) -> Vec<Result> {
+    let merged: Vec<Result> = []
+    let index_by_hash: Map<str, u64> = Map.new()
+
+    for item in move items {
+        let key = core.to_ascii_lower(item.info_hash.trim())
+        if key.is_empty() {
+            merged.push(move item)
+            continue
+        }
+        match index_by_hash.lookup(key) {
+            .None => {
+                let pos = merged.len()
+                index_by_hash.insert(move key, pos)
+                merged.push(move item)
+            }
+            .Some(idx) => {
+                let prov = item.provider.clone()
+                if !prov.is_empty() && prov != merged[idx].provider && !vec_contains_str(merged[idx].also_on, prov) {
+                    merged[idx].also_on.push(move prov)
+                }
+                if item.known_seeders && (!merged[idx].known_seeders || item.seeders > merged[idx].seeders) {
+                    merged[idx].seeders = item.seeders
+                    merged[idx].known_seeders = true
+                }
+                if item.known_leechers && (!merged[idx].known_leechers || item.leechers > merged[idx].leechers) {
+                    merged[idx].leechers = item.leechers
+                    merged[idx].known_leechers = true
+                }
+                if merged[idx].size == 0 && item.size > 0 {
+                    merged[idx].size = item.size
+                }
+                if item.trusted {
+                    merged[idx].trusted = true
+                }
+            }
+        }
+    }
+    merged
+}
+
+/// Merges duplicate hashes, parses release tags, scores each result, and sorts
+/// descending by score (best first).
+pub fn rank_results(query: str, move items: Vec<Result>, w: core.RankingWeights) -> Vec<ScoredResult> {
+    let deduped = merge_results(move items)
+    let scored: Vec<ScoredResult> = Vec.with_capacity(deduped.len())
+    for r in move deduped {
+        let tags = parse_tags(r.title)
+        let sc = score_result(r, tags, w)
+        let noise = noise_reasons(query, r.title, tags, r.seeders, r.known_seeders)
+        scored.push(ScoredResult { result: move r, tags: move tags, score: sc, noise: move noise })
+    }
+    scored.sort_by { a, b =>
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else { .Equal }
+    }
+    scored
+}
+
+priv fn quality_boost(t: Tags) -> f64 {
+    let b: f64 = 0.0
+    match t.resolution {
+        .R2160 => b += 18.0,
+        .R1080 => b += 15.0,
+        .R720 => b += 8.0,
+        _ => (),
+    }
+    match t.source {
+        .Remux => b += 12.0,
+        .WebDl => b += 10.0,
+        .BluRay => b += 10.0,
+        .WebRip => b += 7.0,
+        .Hdtv => b += 3.0,
+        .Dvd => b += 2.0,
+        .Cam => b -= 60.0,
+        .Unknown => (),
+    }
+    match t.codec {
+        "x265" | "av1" => b += 4.0,
+        "x264" => b += 2.0,
+        _ => (),
+    }
+    if t.hdr { b += 3.0 }
+    if t.dv { b += 4.0 }
+    if t.proper { b += 5.0 }
+    match t.audio {
+        "Atmos" | "TrueHD" | "DTS-HD" | "DTS-X" | "FLAC" | "DDP5.1" | "DDP" | "DTS" => b += 3.0,
+        "AC3" | "Opus" => b += 1.0,
+        _ => (),
+    }
+    b
+}
+
+priv fn trust_boost(r: Result) -> f64 {
+    if r.trusted { return 1.0 }
+    match r.provider {
+        "yts" => 0.5,
+        "eztv" => 0.2,
+        _ => 0.0,
+    }
+}
+
+priv fn dead_penalty(seeders: i64, w: core.RankingWeights) -> f64 {
+    if seeders <= 0 { return w.dead_penalty }
+    if seeders <= 2 { return 20.0 }
+    0.0
+}
+
+priv fn log10(x: f64) -> f64 { std.f64.ln(x) / LN10 }
+priv fn log2(x: f64) -> f64 { std.f64.ln(x) / LN2 }
+
+priv fn vec_contains_str(items: [str], target: str) -> bool {
+    for x in items {
+        if x == target { return true }
+    }
+    false
+}

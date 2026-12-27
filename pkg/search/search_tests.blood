@@ -1,0 +1,126 @@
+namespace search
+
+test "parse_tags extracts 4k remux dv atmos and scene group" {
+    let t = parse_tags("Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.HDR10.DV.TrueHD.Atmos.x265-FraMeSToR")
+    assert(t.resolution == .R2160)
+    assert(t.source == .Remux)
+    assert(t.hdr)
+    assert(t.dv)
+    assert(t.audio == "Atmos")
+    assert(t.codec == "x265")
+    assert(t.group == "FraMeSToR")
+    assert(!t.is_pack())
+}
+
+test "parse_tags handles anime groups, episodes, and season packs" {
+    let ep = parse_tags("[SubsPlease] Frieren - S01E12 (1080p) [10bit] WEB-DL")
+    assert(ep.group == "SubsPlease")
+    assert(ep.season == 1)
+    assert(ep.episode == 12)
+    assert(ep.resolution == .R1080)
+    assert(ep.source == .WebDl)
+    assert(ep.bit_depth == 10)
+    assert(!ep.is_pack())
+
+    let pack = parse_tags("Breaking.Bad.S01-S05.1080p.BluRay.x265-FLUX")
+    assert(pack.season == 1)
+    assert(pack.season_end == 5)
+    assert(pack.complete)
+    assert(pack.is_pack())
+}
+
+test "noise_reasons flags cams, zero seeds, soundtracks, and unrequested languages" {
+    let cam_tags = parse_tags("Movie.2025.HDCAM.Hindi.Dubbed")
+    let n1 = noise_reasons("movie 2025", "Movie.2025.HDCAM.Hindi.Dubbed", cam_tags, 0, true)
+    assert(n1.len() == 3) // zero seed + cam + language variant
+
+    // Asking for Hindi explicitly must NOT dim the Hindi release as a language variant.
+    let n2 = noise_reasons("movie 2025 hindi", "Movie.2025.1080p.WEB-DL.Hindi", parse_tags("Movie.2025.1080p.WEB-DL.Hindi"), 25, true)
+    assert(n2.is_empty())
+
+    let ost = noise_reasons("interstellar", "Interstellar Original Score OST FLAC", parse_tags("Interstellar Original Score OST FLAC"), 10, true)
+    assert(ost.len() == 1)
+    assert(ost[0] == "soundtrack")
+}
+
+test "merge_results deduplicates infohashes and rank_results orders cleanly" {
+    let w = core.RankingWeights {}
+    let items: Vec<Result> = [
+        Result {
+            title: "Movie.2025.HDCAM-BAD",
+            info_hash: "1111111111111111111111111111111111111111",
+            magnet: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+            seeders: 50,
+            leechers: 10,
+            provider: "tpb",
+        },
+        Result {
+            title: "Movie.2025.1080p.WEB-DL.DDP.x265-FLUX",
+            info_hash: "2222222222222222222222222222222222222222",
+            magnet: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+            seeders: 40,
+            leechers: 5,
+            provider: "knaben",
+            trusted: true,
+        },
+        Result {
+            title: "Movie.2025.1080p.WEB-DL.DDP.x265-FLUX",
+            info_hash: "2222222222222222222222222222222222222222",
+            magnet: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+            seeders: 85,
+            leechers: 12,
+            provider: "1337x",
+        },
+        Result {
+            title: "Movie.2025.2160p.REMUX.DV-DEAD",
+            info_hash: "3333333333333333333333333333333333333333",
+            magnet: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333",
+            seeders: 0,
+            leechers: 0,
+            provider: "knaben",
+        },
+    ]
+
+    let ranked = rank_results("movie 2025", move items, w)
+    assert(ranked.len() == 3)
+    // Healthy 1080p WEB-DL merged across knaben+1337x must rank #1 with merged max seeders.
+    assert(ranked[0].result.info_hash == "2222222222222222222222222222222222222222")
+    assert(ranked[0].result.seeders == 85)
+    assert(ranked[0].result.also_on.len() == 1)
+    assert(ranked[0].result.also_on[0] == "1337x")
+    // Dead 0-seeder torrent must sink to the very bottom.
+    assert(ranked[2].result.info_hash == "3333333333333333333333333333333333333333")
+    assert(ranked[0].score > ranked[1].score)
+    assert(ranked[1].score > ranked[2].score)
+}
+
+test "autopilot parses inline constraints and picks best matching release" {
+    let intent = parse_intent("dune 1080p x265 <10gb")
+    assert(intent.min_resolution == .R1080)
+    assert(intent.prefer_codec == "x265")
+    assert(intent.max_size_bytes == 10 * core.GIB)
+
+    let items: Vec<Result> = [
+        Result {
+            title: "Dune.2024.2160p.REMUX-HUGE",
+            info_hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            size: 40 * core.GIB,
+            seeders: 200,
+            provider: "knaben",
+        },
+        Result {
+            title: "Dune.2024.1080p.WEB-DL.x265-CLEAN",
+            info_hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            magnet: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            size: 4 * core.GIB,
+            seeders: 60,
+            provider: "knaben",
+            trusted: true,
+        },
+    ]
+    let ranked = rank_results(intent.query, move items, core.RankingWeights {})
+    let picks = select_picks(intent, move ranked)
+    assert(picks.len() == 1)
+    assert(picks[0].item.result.info_hash == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+}

@@ -1,0 +1,76 @@
+/// Fast-start piece prioritization for streaming video while downloading.
+/// Mirrors internal/engine/stream.go:
+///   - First ~8 MiB (min 2 pieces) at Priority.TOP for instant first frame.
+///   - Last ~2 MiB (min 2 pieces) at Priority.TOP for MP4 moov / MKV Cues index.
+///   - Next ~16 MiB (min 4 pieces) after the head at readahead priority (level 6).
+///   - Remaining pieces of the file at Priority.NORMAL.
+namespace engine
+
+pub const READAHEAD_PRIORITY: btorrent.Priority = btorrent.Priority { level: 6 }
+
+const HEAD_BYTES: u64 = 8 * 1024 * 1024
+const READAHEAD_BYTES: u64 = 16 * 1024 * 1024
+const TAIL_BYTES: u64 = 2 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub struct PlaybackPlan {
+    pub head_begin: u32
+    pub head_end: u32
+    pub readahead_end: u32
+    pub tail_begin: u32
+    pub file_end: u32
+}
+
+/// Computes the head, readahead, and tail piece spans for a video file whose
+/// pieces lie in `[begin, end)`.
+pub fn plan_playback_pieces(begin: u32, end: u32, piece_length: u64) -> PlaybackPlan {
+    if end <= begin {
+        return PlaybackPlan {
+            head_begin: begin,
+            head_end: begin,
+            readahead_end: begin,
+            tail_begin: begin,
+            file_end: begin,
+        }
+    }
+    let plen = if piece_length == 0 { 1024 * 1024 } else { piece_length }
+    let head_count = max_u32(2, (HEAD_BYTES / plen).to_u32())
+    let readahead_count = max_u32(4, (READAHEAD_BYTES / plen).to_u32())
+    let tail_count = max_u32(2, (TAIL_BYTES / plen).to_u32())
+
+    let head_end = min_u32(end, begin + head_count)
+    let readahead_end = min_u32(end, head_end + readahead_count)
+    let tail_begin = if end > begin + tail_count { end - tail_count } else { begin }
+
+    PlaybackPlan {
+        head_begin: begin,
+        head_end,
+        readahead_end,
+        tail_begin,
+        file_end: end,
+    }
+}
+
+/// Expands a PlaybackPlan into `(piece_index, Priority)` assignments suitable for
+/// `btorrent.Session.set_piece_priorities`.
+pub fn playback_priority_changes(plan: PlaybackPlan) -> Vec<(u32, btorrent.Priority)> {
+    let out: Vec<(u32, btorrent.Priority)> = []
+    if plan.file_end <= plan.head_begin { return out }
+
+    let p = plan.head_begin
+    while p < plan.file_end {
+        let prio = if p < plan.head_end || p >= plan.tail_begin {
+            btorrent.Priority.TOP
+        } else if p < plan.readahead_end {
+            READAHEAD_PRIORITY
+        } else {
+            btorrent.Priority.NORMAL
+        }
+        out.push((p, prio))
+        p += 1
+    }
+    out
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+priv fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }

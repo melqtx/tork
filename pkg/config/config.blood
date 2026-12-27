@@ -1,0 +1,443 @@
+/// tork configuration loader/parser for ~/.tork/config.yaml, including
+/// built-in & custom BYO search sources (`providers:`) and strict SOCKS5 proxy.
+namespace config
+
+@derive(Eq, Show)
+pub struct ProviderConfig {
+    pub label: str = ""
+    pub api_key: str = ""
+    pub enabled: bool = true
+    pub kind: str = ""
+    pub mirror: str = ""
+    pub search_url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub dir: str = ""
+    pub download_dir: str = ""
+    pub seed_after_complete: bool = true
+    pub max_connections: i64 = 50
+    pub listen_port: i64 = 0
+    pub search_timeout_seconds: i64 = 15
+    pub preview_before_download: bool = true
+    pub hide_nsfw: bool = true
+    pub hide_linux_isos: bool = false
+    pub player: str = ""
+    pub torrent_interface: str = ""
+    pub listen_interfaces: str = ""
+    pub storage_mode: str = "file"
+    pub watch_dir: str = ""
+    pub updates: str = "auto"
+    pub max_seed_ratio: f64 = 0.0
+    pub max_seed_minutes: i64 = 0
+    pub on_complete: str = ""
+    pub quiet_hours: str = ""
+    pub quiet_down_limit: str = ""
+    pub quiet_up_limit: str = ""
+    pub rss_url: str = ""
+    pub rss_include: str = ""
+    pub rss_exclude: str = ""
+    pub proxy_socks5: str = ""
+    pub min_free_gib: u64 = 2
+    pub organization: Organization = Organization {}
+    pub ranking: core.RankingWeights = core.RankingWeights {}
+    pub providers: Map<str, ProviderConfig> = Map.new()
+}
+
+pub fn Config.default(dir: str) -> Config {
+    let dl = if dir.ends_with("/.tork") {
+        let home = dir[0..(dir.len() - 6)].clone()
+        std.path.join(std.path.join(home, "Downloads"), "tork")
+    } else {
+        std.path.join(dir, "downloads")
+    }
+    Config {
+        dir: dir.clone(),
+        download_dir: dl,
+    }
+}
+
+pub fn Config.config_path(c: Config) -> str { std.path.join(c.dir, "config.yaml") }
+pub fn Config.state_path(c: Config) -> str { std.path.join(c.dir, "state.json") }
+
+/// Returns true if `id` is one of the 4 built-in public search indexers.
+pub fn is_builtin_source(id: str) -> bool {
+    match core.to_ascii_lower(id.trim()) {
+        "knaben" | "nyaa" | "tpb" | "yts" => true,
+        _ => false,
+    }
+}
+
+/// Validates and returns the active SOCKS5 proxy route (fail-closed on bad URL).
+pub fn Config.proxy_route(c: Config) -> ProxyRoute fails { ProxyError } {
+    parse_proxy(c.proxy_socks5)?
+}
+
+/// Returns true if built-in source `id` is enabled (defaults to true unless
+/// explicitly disabled in `config.yaml`).
+pub fn Config.builtin_enabled(c: Config, id: str) -> bool {
+    match c.providers.get_view(id) {
+        .Some(pc) => pc.enabled,
+        .None => true,
+    }
+}
+
+/// Returns an optional mirror override for built-in source `id`.
+pub fn Config.builtin_mirror(c: Config, id: str) -> str {
+    match c.providers.get_view(id) {
+        .Some(pc) => pc.mirror.trim(),
+        .None => "",
+    }
+}
+
+/// Returns the normalized update policy: "auto", "notify", or "off".
+pub fn Config.updates_mode(c: Config) -> str {
+    match core.to_ascii_lower(c.updates.trim()) {
+        "notify" => "notify",
+        "off" | "false" | "disabled" | "none" => "off",
+        _ => "auto",
+    }
+}
+
+/// Parses tork's YAML config subset into a Config initialized with defaults.
+/// Supports nested `proxy:`, `organization:`, `ranking:`, and 3-level `providers:`.
+pub fn parse_yaml_config(dir: str, text: str) -> Config {
+    let cfg = Config.default(dir)
+    let section = ""
+    let subsection = ""
+
+    for raw_line in text.lines() {
+        let stripped = strip_yaml_comment(raw_line)
+        let trimmed = stripped.trim()
+        if trimmed.is_empty() { continue }
+
+        let indent = leading_spaces(stripped)
+        let .Some((k_raw, v_raw)) = core.split_once(trimmed, ":") else { continue }
+        let key = unquote_scalar(k_raw.trim())
+        let val = unquote_scalar(v_raw.trim())
+
+        if indent == 0 {
+            if val.is_empty() {
+                section = key
+                subsection = ""
+                continue
+            }
+            section = ""
+            subsection = ""
+            apply_top_level(mut cfg, key, val)
+        } else if indent <= 2 {
+            if val.is_empty() {
+                subsection = key.clone()
+                if section == "providers" && !cfg.providers.contains(key) {
+                    cfg.providers.insert(move key, ProviderConfig {})
+                }
+                continue
+            }
+            subsection = ""
+            apply_section(mut cfg, section, key, val)
+        } else if section == "organization" && subsection == "folders" {
+            cfg.organization.folders.insert(move key, move val)
+        } else if section == "providers" && !subsection.is_empty() {
+            apply_provider_field(mut cfg, subsection, key, val)
+        }
+    }
+    cfg
+}
+
+/// Loads `dir/config.yaml` if present, otherwise returns defaults without mutating disk.
+pub fn load_read_only(dir: str) -> Config needs { std.sys.Fs } {
+    let path = std.path.join(dir, "config.yaml")
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return Config.default(dir)
+    }
+    match (try std.sys.Fs.read_text(path)).ok() {
+        .Some(text) => parse_yaml_config(dir, text),
+        .None => Config.default(dir),
+    }
+}
+
+/// Persists `config.providers` cleanly back into `<config.dir>/config.yaml`, preserving
+/// all non-`providers:` settings already in the file.
+pub fn save_providers_to_yaml(config: Config) -> bool needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.make_dir_all(config.dir)).ok()
+    let path = config.config_path()
+    let existing = if std.sys.Fs.exists(path) ?? false {
+        (try std.sys.Fs.read_text(path)).ok() ?? ""
+    } else {
+        ""
+    }
+
+    // Strip any existing `providers:` top-level block cleanly so we rewrite it deterministically.
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 512)
+    let skipping_providers = false
+    for line in existing.lines() {
+        let stripped = strip_yaml_comment(line)
+        let trimmed = stripped.trim()
+        let indent = leading_spaces(stripped)
+        if indent == 0 && !trimmed.is_empty() {
+            if trimmed == "providers:" || trimmed.starts_with("providers:") {
+                skipping_providers = true
+                continue
+            } else {
+                skipping_providers = false
+            }
+        }
+        if !skipping_providers {
+            out.push_str(line)
+            out.push_str("\n")
+        }
+    }
+
+    if config.providers.len() > 0 {
+        out.push_str("providers:\n")
+        for id in config.providers.keys_view() {
+            if config.providers.get_view(id) is .Some(pc) {
+                out.push_str("  ${id}:\n")
+                out.push_str("    enabled: ${if pc.enabled { "true" } else { "false" }}\n")
+                if !pc.label.is_empty() {
+                    out.push_str("    name: \"${yaml_escape(pc.label)}\"\n")
+                }
+                if !pc.kind.is_empty() {
+                    out.push_str("    type: \"${yaml_escape(pc.kind)}\"\n")
+                }
+                if !pc.search_url.is_empty() {
+                    out.push_str("    search_url: \"${yaml_escape(pc.search_url)}\"\n")
+                }
+                if !pc.api_key.is_empty() {
+                    out.push_str("    api_key: \"${yaml_escape(pc.api_key)}\"\n")
+                }
+                if !pc.mirror.is_empty() {
+                    out.push_str("    mirror: \"${yaml_escape(pc.mirror)}\"\n")
+                }
+            }
+        }
+    }
+
+    let text = (try out.to_str()).ok() ?? ""
+    let tmp = "${path}.tmp"
+    if (try std.sys.write_text(tmp, text)).is_err() { return false }
+    (try std.sys.Fs.rename(tmp, path)).is_ok()
+}
+
+/// Updates a single scalar key in `<dir>/config.yaml` atomically while
+/// preserving comments, `providers:`, and unrelated settings.
+/// Supports top-level keys (`download_dir`, `player`, `watch_dir`, `updates`,
+/// `max_connections`, `max_seed_ratio`, `max_seed_minutes`, `min_free_gib`,
+/// `torrent_interface`, `on_complete`, `quiet_hours`, `quiet_down_limit`,
+/// `quiet_up_limit`, `rss_url`, `rss_include`, `rss_exclude`, `seed_after_complete`)
+/// and nested `proxy.socks5`.
+pub fn set_yaml_key(dir: str, raw_key: str, raw_val: str) -> Result<str, str> needs { std.sys.Fs } {
+    let key = core.to_ascii_lower(raw_key.trim())
+    let val = raw_val.trim()
+    if key == "proxy.socks5" {
+        if !val.is_empty() {
+            let chk = try { let _ = parse_proxy(val)?; "" } catch {
+                ProxyError { message } => message,
+            }
+            if !chk.is_empty() { return .Err(chk) }
+        }
+    } else if !is_settable_top_key(key) {
+        return .Err("unsupported config key '$raw_key'")
+    }
+
+    let _ = (try std.sys.Fs.make_dir_all(dir)).ok()
+    let path = std.path.join(dir, "config.yaml")
+    let existing = if std.sys.Fs.exists(path) ?? false {
+        (try std.sys.Fs.read_text(path)).ok() ?? ""
+    } else {
+        ""
+    }
+
+    let out = std.bytes.Bytes.with_capacity(existing.len() + 128)
+    if key == "proxy.socks5" {
+        let in_proxy = false
+        let replaced = false
+        for line in existing.lines() {
+            let stripped = strip_yaml_comment(line)
+            let trimmed = stripped.trim()
+            let indent = leading_spaces(stripped)
+            if indent == 0 && !trimmed.is_empty() {
+                in_proxy = trimmed == "proxy:" || trimmed.starts_with("proxy:")
+                out.push_str(line)
+                out.push_str("\n")
+                continue
+            }
+            if in_proxy && indent > 0 && trimmed.starts_with("socks5:") {
+                if !val.is_empty() {
+                    out.push_str("  socks5: \"${yaml_escape(val)}\"\n")
+                }
+                replaced = true
+                continue
+            }
+            out.push_str(line)
+            out.push_str("\n")
+        }
+        if !replaced && !val.is_empty() {
+            out.push_str("proxy:\n  socks5: \"${yaml_escape(val)}\"\n")
+        }
+    } else {
+        let replaced = false
+        for line in existing.lines() {
+            let stripped = strip_yaml_comment(line)
+            let trimmed = stripped.trim()
+            let indent = leading_spaces(stripped)
+            if indent == 0 && trimmed.starts_with("${key}:") {
+                out.push_str("${key}: ${format_yaml_val(key, val)}\n")
+                replaced = true
+                continue
+            }
+            out.push_str(line)
+            out.push_str("\n")
+        }
+        if !replaced {
+            out.push_str("${key}: ${format_yaml_val(key, val)}\n")
+        }
+    }
+
+    let text = (try out.to_str()).ok() ?? ""
+    let tmp = "${path}.tmp"
+    if (try std.sys.write_text(tmp, text)).is_err() {
+        return .Err("failed to write ${path}")
+    }
+    if (try std.sys.Fs.rename(tmp, path)).is_err() {
+        return .Err("failed to atomically replace ${path}")
+    }
+    .Ok(val)
+}
+
+priv fn is_settable_top_key(k: str) -> bool {
+    match k {
+        "download_dir" | "seed_after_complete" | "max_connections" | "listen_port"
+        | "search_timeout_seconds" | "hide_nsfw" | "player" | "torrent_interface" | "listen_interfaces"
+        | "storage_mode" | "watch_dir" | "updates" | "max_seed_ratio"
+        | "max_seed_minutes" | "min_free_gib" | "on_complete" | "quiet_hours"
+        | "quiet_down_limit" | "quiet_up_limit" | "rss_url" | "rss_include"
+        | "rss_exclude" => true,
+        _ => false,
+    }
+}
+
+priv fn format_yaml_val(key: str, val: str) -> str {
+    match key {
+        "seed_after_complete" | "hide_nsfw" | "max_connections" | "listen_port"
+        | "search_timeout_seconds" | "max_seed_ratio" | "max_seed_minutes"
+        | "min_free_gib" => val.clone(),
+        _ => "\"${yaml_escape(val)}\"",
+    }
+}
+
+priv fn yaml_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn apply_provider_field(mut cfg: Config, id: str, key: str, val: str) {
+    let cur = match cfg.providers.get_view(id) {
+        .Some(p) => ProviderConfig {
+            label: p.label.clone(),
+            api_key: p.api_key.clone(),
+            enabled: p.enabled,
+            kind: p.kind.clone(),
+            mirror: p.mirror.clone(),
+            search_url: p.search_url.clone(),
+        },
+        .None => ProviderConfig {},
+    }
+    match key {
+        "name" | "label" => cur.label = val.clone(),
+        "api_key" => cur.api_key = val.clone(),
+        "enabled" => if parse_bool(val) is .Some(b) { cur.enabled = b },
+        "type" => cur.kind = core.to_ascii_lower(val.trim()),
+        "mirror" => cur.mirror = val.clone(),
+        "search_url" => cur.search_url = val.clone(),
+        _ => (),
+    }
+    cfg.providers.insert(id.clone(), move cur)
+}
+
+priv fn apply_top_level(mut cfg: Config, key: str, val: str) {
+    match key {
+        "download_dir" => cfg.download_dir = val.clone(),
+        "seed_after_complete" => if parse_bool(val) is .Some(b) { cfg.seed_after_complete = b },
+        "max_connections" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.max_connections = n },
+        "listen_port" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.listen_port = n },
+        "search_timeout_seconds" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.search_timeout_seconds = n },
+        "preview_before_download" => if parse_bool(val) is .Some(b) { cfg.preview_before_download = b },
+        "hide_nsfw" => if parse_bool(val) is .Some(b) { cfg.hide_nsfw = b },
+        "hide_linux_isos" => if parse_bool(val) is .Some(b) { cfg.hide_linux_isos = b },
+        "player" => cfg.player = val.clone(),
+        "torrent_interface" => cfg.torrent_interface = val.clone(),
+        "listen_interfaces" => cfg.listen_interfaces = val.clone(),
+        "storage_mode" => cfg.storage_mode = val.clone(),
+        "watch_dir" => cfg.watch_dir = val.clone(),
+        "updates" => cfg.updates = val.clone(),
+        "max_seed_ratio" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.max_seed_ratio = f },
+        "max_seed_minutes" => if (try std.num.parse_i64(val)).ok() is .Some(n) { cfg.max_seed_minutes = n },
+        "on_complete" => cfg.on_complete = val.clone(),
+        "quiet_hours" => cfg.quiet_hours = val.clone(),
+        "quiet_down_limit" => cfg.quiet_down_limit = val.clone(),
+        "quiet_up_limit" => cfg.quiet_up_limit = val.clone(),
+        "rss_url" => cfg.rss_url = val.clone(),
+        "rss_include" => cfg.rss_include = val.clone(),
+        "rss_exclude" => cfg.rss_exclude = val.clone(),
+        "min_free_gib" => if (try std.num.parse_u64(val)).ok() is .Some(n) { cfg.min_free_gib = n },
+        _ => (),
+    }
+}
+
+priv fn apply_section(mut cfg: Config, section: str, key: str, val: str) {
+    match section {
+        "proxy" => if key == "socks5" { cfg.proxy_socks5 = val.clone() },
+        "organization" => if key == "enabled" {
+            if parse_bool(val) is .Some(b) { cfg.organization.enabled = b }
+        },
+        "ranking" => match key {
+            "seeders" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.seeders = f },
+            "health" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.health = f },
+            "quality" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.quality = f },
+            "trusted" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.trusted = f },
+            "dead_penalty" => if (try std.num.parse_f64(val)).ok() is .Some(f) { cfg.ranking.dead_penalty = f },
+            _ => (),
+        },
+        _ => (),
+    }
+}
+
+priv fn parse_bool(s: str) -> Option<bool> {
+    match core.to_ascii_lower(s.trim()) {
+        "true" | "yes" | "on" => .Some(true),
+        "false" | "no" | "off" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn leading_spaces(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == ' ' { n += 1 }
+    n
+}
+
+priv fn strip_yaml_comment(line: str) -> str {
+    let in_single = false
+    let in_double = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == '\'' && !in_double { in_single = !in_single }
+        else if c == '"' && !in_single { in_double = !in_double }
+        else if c == '#' && !in_single && !in_double {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_scalar(s: str) -> str {
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
