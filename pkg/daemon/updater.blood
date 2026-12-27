@@ -1,0 +1,174 @@
+/// Self-updater SHA-256 verification, managed-install detection, state backup,
+/// and release check cache (`update.json`). Mirrors internal/updater/updater.go.
+namespace daemon
+
+pub const CHECKED_FILE: str = "update.json"
+
+@derive(Eq, Show, std.Json)
+pub struct UpdateCache {
+    pub latest: str = ""
+    pub checked_at: i64 = 0
+    pub failed_at: i64 = 0
+    pub refused: str = ""
+    pub installed_version: str = ""
+    pub installed_at: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ManagedInstall {
+    pub manager: str
+    pub hint: str
+}
+
+/// Computes the lowercase 64-hex SHA-256 digest of `data` using Blood's `std.crypto.Sha256`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let digest = h.finish()
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_lower(b >> 4))
+        out.push_byte(hex_lower(b & 0x0F))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Parses a `sha256sum` / `shasum -a 256` file and returns the lowercase 64-hex
+/// digest matching `asset` (or the sole digest in a single-line file).
+pub fn parse_sha256_file(text: str, asset: str) -> Option<str> {
+    let fallback: Option<str> = .None
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = split_whitespace(line)
+        if parts.is_empty() { continue }
+        let digest = core.to_ascii_lower(parts[0])
+        if digest.len() != 64 || !is_hex64(digest) { continue }
+        if parts.len() == 1 {
+            if fallback is .None { fallback = .Some(digest) }
+            continue
+        }
+        let name = parts[1].clone()
+        let name = if name.starts_with("*") { name[1..name.len()].clone() } else { name }
+        let base = match core.rsplit_once(name, "/") {
+            .Some((_, tail)) => tail,
+            .None => name,
+        }
+        if base == asset {
+            return .Some(digest)
+        }
+        if fallback is .None { fallback = .Some(digest) }
+    }
+    fallback
+}
+
+/// Detects whether `exe_path` is owned by Homebrew, Nix, or an OS package manager.
+pub fn detect_managed_install(exe_path: str) -> Option<ManagedInstall> {
+    if exe_path.starts_with("/nix/store/") {
+        return .Some(ManagedInstall {
+            manager: "Nix",
+            hint: "nix profile upgrade tork",
+        })
+    }
+    if exe_path.contains("/Cellar/tork/") {
+        return .Some(ManagedInstall {
+            manager: "Homebrew",
+            hint: "brew upgrade tork",
+        })
+    }
+    if exe_path == "/usr/bin/tork" {
+        return .Some(ManagedInstall {
+            manager: "system package manager",
+            hint: "upgrade tork via your OS package manager",
+        })
+    }
+    .None
+}
+
+/// Copies `<config_dir>/state.json` to `<config_dir>/state.before-<ver>.bak`
+/// before swapping binaries. Returns `.None` if no `state.json` exists.
+pub fn backup_state(config_dir: str, from_version: str) -> Option<str> needs { std.sys.Fs } {
+    let src = std.path.join(config_dir, "state.json")
+    if !(std.sys.Fs.exists(src) ?? false) { return .None }
+    let raw = (try std.sys.Fs.read_text(src)).ok()?
+    let label = sanitize_ver(from_version)
+    let dst = std.path.join(config_dir, "state.before-${label}.bak")
+    if (try std.sys.write_text(dst, raw)).is_ok() {
+        .Some(dst)
+    } else {
+        .None
+    }
+}
+
+pub fn read_update_cache(config_dir: str) -> UpdateCache needs { std.sys.Fs } {
+    let path = std.path.join(config_dir, CHECKED_FILE)
+    let .Some(raw) = (try std.sys.Fs.read_text(path)).ok() else { return UpdateCache {} }
+    (try std.json.decode<UpdateCache>(raw)).ok() ?? UpdateCache {}
+}
+
+pub fn write_update_cache(config_dir: str, cache: UpdateCache) -> bool needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.make_dir_all(config_dir)).ok()
+    let path = std.path.join(config_dir, CHECKED_FILE)
+    let encoded = std.json.encode(cache)
+    let pretty = (try std.json.format_pretty(encoded)).ok() ?? encoded
+    (try std.sys.write_text(path, "${pretty}\n")).is_ok()
+}
+
+/// Returns the GitHub release asset filename for this host OS/architecture.
+pub fn host_release_asset() -> Option<str> {
+    let os = match std.os.target() {
+        .MacOs => "darwin",
+        .Linux => "linux",
+        .Windows => "windows",
+        _ => return .None,
+    }
+    let arch = match std.os.host_cpu() {
+        .Aarch64 => "arm64",
+        .X86_64 => "amd64",
+    }
+    let ext = if os == "windows" { ".zip" } else { ".tar.gz" }
+    .Some("tork-${os}-${arch}${ext}")
+}
+
+priv fn sanitize_ver(raw: str) -> str {
+    let s = raw.trim()
+    let s = if s.starts_with("v") { s[1..s.len()].clone() } else { s }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if ok { out.push_byte(c) }
+    }
+    let cleaned = (try out.to_str()).ok() ?? ""
+    if cleaned.is_empty() { "unknown" } else { cleaned }
+}
+
+priv fn hex_lower(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' { i += 1 }
+        out.push(s[start..i].clone())
+    }
+    out
+}

@@ -1,0 +1,76 @@
+/// Human-readable byte size and bandwidth rate formatting/parsing.
+namespace core
+
+pub const KIB: u64 = 1024
+pub const MIB: u64 = 1024 * 1024
+pub const GIB: u64 = 1024 * 1024 * 1024
+pub const TIB: u64 = 1024 * 1024 * 1024 * 1024
+
+/// Formats a byte count cleanly with one decimal place above 1 KiB.
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < KIB { return "${bytes} B" }
+    if bytes < MIB { return format_scaled(bytes, KIB, "KiB") }
+    if bytes < GIB { return format_scaled(bytes, MIB, "MiB") }
+    if bytes < TIB { return format_scaled(bytes, GIB, "GiB") }
+    format_scaled(bytes, TIB, "TiB")
+}
+
+/// Formats a transfer rate in bytes/sec.
+pub fn format_rate(bps: u64) -> str { "${format_bytes(bps)}/s" }
+
+/// Parses rate or size strings like "0", "10MB", "2MiB", "500KB", "1.5GB" into bytes.
+pub fn parse_byte_size(raw: str) -> Option<u64> {
+    let s = to_ascii_lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s == "0" || s == "unlimited" || s == "off" { return .Some(0) }
+
+    // Strip optional trailing "/s"
+    let s = if s.ends_with("/s") { s[0..s.len() - 2].clone() } else { s }
+
+    let split_at: u64 = 0
+    while split_at < s.len() {
+        let c = s.byte(split_at)
+        if (c >= '0' && c <= '9') || c == '.' {
+            split_at += 1
+        } else {
+            break
+        }
+    }
+    if split_at == 0 { return .None }
+    let num_str = s[0..split_at].clone()
+    let unit = s[split_at..s.len()].trim()
+
+    let mult: u64 = match unit {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => KIB,
+        "m" | "mb" | "mib" => MIB,
+        "g" | "gb" | "gib" => GIB,
+        "t" | "tb" | "tib" => TIB,
+        _ => return .None,
+    }
+
+    match split_once(num_str, ".") {
+        .None => {
+            let whole = (try std.num.parse_u64(num_str)).ok()?
+            .Some(whole * mult)
+        }
+        .Some((whole_s, frac_s)) => {
+            if frac_s.is_empty() || frac_s.len() > 3 { return .None }
+            let whole = if whole_s.is_empty() { 0 } else { (try std.num.parse_u64(whole_s)).ok()? }
+            let frac = (try std.num.parse_u64(frac_s)).ok()?
+            let denom: u64 = match frac_s.len() {
+                1 => 10,
+                2 => 100,
+                _ => 1000,
+            }
+            .Some(whole * mult + (frac * mult) / denom)
+        }
+    }
+}
+
+priv fn format_scaled(value: u64, unit: u64, suffix: str) -> str {
+    let tenths = (value * 10) / unit
+    let whole = tenths / 10
+    let rem = tenths % 10
+    "${whole}.${rem} $suffix"
+}

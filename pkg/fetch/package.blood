@@ -1,0 +1,16 @@
+/// Live multi-indexer HTTP/HTTPS search providers, pure-Blood SOCKS5h HTTP/TLS
+/// proxy transport, Torznab/Prowlarr/Jackett BYO-source discovery & fetching,
+/// and stale-while-revalidate disk cache.
+Package {
+    name: "fetch"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "config", caps: [.Fs] }
+        Dep { name: "search" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

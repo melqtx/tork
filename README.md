@@ -4,7 +4,18 @@ Search torrents, choose your files, and manage downloads from your terminal.
 
 Search several indexes at once, compare sizes and seeders, and preview files
 before starting a download. Matching torrents from different indexes share one
-row and combine their trackers. Official Linux images have their own browser.
+row and combine their trackers.
+
+Starting with **v0.7.0**, prebuilt macOS (`arm64`) and Linux (`amd64` / `arm64`)
+releases are powered by a native [Blood](https://github.com/anomalyco/blood) +
+[btorrent](https://github.com/nexxeln/btorrent) engine (~7.2 MB binary, ~22 MB
+RSS under 8-torrent saturation, >900 MiB/s loopback throughput, sub-millisecond
+UNIX-socket IPC). Intel macOS and Windows continue to ship prebuilt Go binaries
+from the same repository.
+
+> **Pre-alpha toolchain notice:** Blood `0.0.19` and its TLS/crypto stack are
+> pre-1.0 and unaudited. Only run tork on trusted networks or behind a trusted
+> VPN/proxy, and pin `v0.6.1` if you require the Go engine exclusively.
 
 ![Tork running in Ghostty: search results, downloads, and source management](docs/demo.gif)
 
@@ -13,6 +24,12 @@ row and combine their trackers. Official Linux images have their own browser.
 [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
 
 ## Install
+
+### Quick install (macOS & Linux)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/melqtx/tork/main/install.sh | sh
+```
 
 ### macOS (Homebrew)
 
@@ -111,12 +128,42 @@ tork play --player mpv ./video.torrent
 
 ```sh
 tork search -n 5 --json "ubuntu"
-tork add --category linux ./ubuntu.torrent
+tork add "magnet:?xt=urn:btih:..."
 tork status --json
+tork peers
+tork files <hash> --only 0
+tork pause <hash | all>
+tork resume <hash | all>
+tork verify <hash | all>
+tork rm <hash | all> [--delete-files]
+tork open [hash]
 tork limits --down 10MB --up 2MB
-tork pause all
-tork resume all
+tork config [list | get KEY | set KEY VALUE | path]
+tork proxy [status | tor | set socks5://host:port | off]
+tork service [install | uninstall | status]
+tork share ./file.mkv
+tork cast ./movie.mp4
+tork install-handler
+tork doctor [--proxy-check]
+tork stop
+tork update [--check | --version vX.Y.Z | --rollback | --mode auto|notify|off]
 ```
+
+### Updates
+
+```sh
+tork update                 # install the latest release (stops & restarts session cleanly)
+tork update --check         # check for a newer release without installing
+tork update --version v0.6.1 # install or downgrade to a specific release tag
+tork update --rollback      # restore the previous binary backup
+tork update --mode notify   # auto (default), notify, or off
+```
+
+When `updates: auto` is enabled (the default), the background session checks for
+new releases every 6 hours, verifies SHA-256 checksums, backs up `state.json` to
+`state.before-<ver>.bak`, and applies the update automatically when nothing is
+playing. Homebrew and Nix installs report their package-manager upgrade command
+instead of modifying managed stores.
 
 On macOS and Linux, `add` starts the background session if needed. Use a
 transfer hash from the session to target one download with `pause`, `resume`
@@ -248,18 +295,19 @@ credential-bearing URLs out of shared configs.
 
 ## Configuration
 
-Config lives in `~/.tork/config.yaml`. Common options, shown with their defaults:
+Config lives in `~/.tork/config.yaml` (or edit via `tork config set <key> <value>`). Common options, shown with their defaults:
 
 ```yaml
-hide_linux_isos: false
 preview_before_download: true
 seed_after_complete: true
 hide_nsfw: true
+min_free_gib: 2
+listen_interfaces: "0.0.0.0:0,[::]:0"
 ```
 
-Set `hide_linux_isos: true` to hide Linux ISOs from Home. Set it to `false`, or
-remove the line, to show them again. Set `seed_after_complete: false` to stop
-seeding when a new download finishes.
+Set `seed_after_complete: false` to stop seeding when a new download finishes.
+On constrained environments with a low file-descriptor limit (`ulimit -n 256`),
+set `tork config set listen_interfaces "0.0.0.0:0"` to halve listener sockets.
 
 Restart tork after editing the config. If it runs in the background, close the
 UI and run `tork stop` first. To use a separate config and session:
@@ -438,6 +486,23 @@ When reporting a bug, include `tork --version`, your OS and terminal, the steps 
 reproduce it, and any relevant source status. Remove credentials from logs.
 
 ## Build from source
+
+### Native Blood binary (macOS arm64, Linux amd64/arm64)
+
+Requires [Blood 0.0.19](https://github.com/anomalyco/blood/releases) and Clang 16+.
+
+```sh
+git clone --recursive https://github.com/melqtx/tork.git
+cd tork
+blood pkg fetch
+blood check pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui pkg/cli
+blood lint pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui pkg/cli
+blood test --engine native pkg/core pkg/config pkg/search pkg/fetch pkg/engine pkg/stream pkg/daemon pkg/web pkg/tui
+BLOOD_CPU=generic blood build cli.main -o ./bin/tork --release
+./bin/tork --version
+```
+
+### Go fallback binary (Intel macOS, Windows, or source distros)
 
 Requires Go 1.26.10+ and a C compiler.
 

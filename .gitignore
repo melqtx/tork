@@ -21,6 +21,9 @@ dist/
 # local Go build cache (never commit)
 .gocache/
 
+# Blood compiler store and build artifacts (never commit)
+.blood/
+
 # downloaded media / test artifacts (never commit these)
 *.iso
 *.torrent

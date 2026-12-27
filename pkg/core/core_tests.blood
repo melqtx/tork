@@ -1,0 +1,100 @@
+namespace core
+
+test "version parsing and semver comparison" {
+    assert(is_newer_version("v0.7.0", "0.6.1"))
+    assert(is_newer_version("v0.6.2", "v0.6.1"))
+    assert(!is_newer_version("v0.6.1", "v0.6.1"))
+    assert(!is_newer_version("v0.6.0", "v0.6.1"))
+    assert(is_newer_version("v0.7.0", "v0.7.0-rc1"))
+    assert(!is_newer_version("v0.7.0-rc1", "v0.7.0"))
+    assert(is_newer_version("v0.7.0-rc2", "v0.7.0-rc1"))
+    assert(!is_newer_version("dev", "v0.6.1"))
+    assert(!is_newer_version("v0.6.1", "dev"))
+}
+
+test "github redirect tag extraction" {
+    assert(tag_from_redirect("https://github.com/melqtx/tork/releases/tag/v0.7.2/") == .Some("v0.7.2"))
+    assert(tag_from_redirect("https://github.com/melqtx/tork/releases/tag/0.8.0?foo=1") == .Some("v0.8.0"))
+    assert(tag_from_redirect("https://github.com/melqtx/tork/releases") is .None)
+}
+
+test "intake classifies magnets, infohashes, torrent urls, and queries" {
+    let m = classify_input("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+24.04%20LTS")
+    assert(m.kind == .Magnet)
+    assert(m.name == "Ubuntu 24.04 LTS")
+
+    let h1 = classify_input("0123456789ABCDEF0123456789abcdef01234567")
+    assert(h1.kind == .InfoHashV1)
+    assert(h1.value == "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+
+    let h2 = classify_input("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert(h2.kind == .InfoHashV2)
+    assert(h2.value == "magnet:?xt=urn:btmh:12200123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+    let u = classify_input("https://example.org/files/debian%2012.iso.torrent?dl=1")
+    assert(u.kind == .TorrentUrl)
+    assert(u.name == "debian 12.iso.torrent")
+
+    let q = classify_input("arch linux 2026")
+    assert(q.kind == .Query)
+}
+
+test "safe entry name rejects traversal and separators" {
+    assert(is_safe_entry_name("Ubuntu-24.04.iso"))
+    assert(!is_safe_entry_name(""))
+    assert(!is_safe_entry_name("."))
+    assert(!is_safe_entry_name(".."))
+    assert(!is_safe_entry_name("../etc/passwd"))
+    assert(!is_safe_entry_name("dir/file"))
+    assert(!is_safe_entry_name("dir\\file"))
+}
+
+test "byte size formatting and parsing" {
+    assert(format_bytes(512) == "512 B")
+    assert(format_bytes(1536) == "1.5 KiB")
+    assert(format_bytes(10 * MIB) == "10.0 MiB")
+    assert(format_rate(2 * MIB) == "2.0 MiB/s")
+
+    assert(parse_byte_size("0") == .Some(0))
+    assert(parse_byte_size("unlimited") == .Some(0))
+    assert(parse_byte_size("10MB") == .Some(10 * MIB))
+    assert(parse_byte_size("1.5GiB") == .Some(GIB + 512 * MIB))
+    assert(parse_byte_size("2MB/s") == .Some(2 * MIB))
+    assert(parse_byte_size("nonsense") is .None)
+}
+
+test "pure Blood QR encoder produces valid v1..v9 matrices and UTF-8 half-block output" {
+    // Version 1 (<=17 bytes): 21x21
+    let q1 = encode_qr("hello world")?
+    assert(q1.version == 1)
+    assert(q1.size == 21)
+    assert(q1.modules.len() == 21 * 21)
+    // Verify top-left, top-right, and bottom-left finder centers (3x3 dark core).
+    assert(q1.is_dark(0, 0) && q1.is_dark(3, 3) && !q1.is_dark(1, 1))
+    assert(q1.is_dark(20, 0) && q1.is_dark(17, 3) && !q1.is_dark(19, 1))
+    assert(q1.is_dark(0, 20) && q1.is_dark(3, 17) && !q1.is_dark(1, 19))
+    // Always-dark module at (8, size - 8)
+    assert(q1.is_dark(8, 13))
+
+    // Version 2 LAN URL (~27 bytes): 25x25
+    let q2 = encode_qr("http://192.168.1.42:47919")?
+    assert(q2.version == 2)
+    assert(q2.size == 25)
+
+    // Version 5+ magnet link with LAN peer hint (~105 bytes)
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=demo.mkv&x.pe=192.168.1.42:6881"
+    let qm = encode_qr(magnet)?
+    assert(qm.version >= 5 && qm.version <= 9)
+    assert(qm.size == qm.version * 4 + 17)
+
+    let art = render_qr("http://192.168.1.42:47919")?
+    let lines = art.lines()
+    // 25 + 4 quiet = 29 rows -> 15 half-block lines
+    assert(lines.len() == 15)
+    assert(art.contains("█"))
+    assert(art.contains("▀") || art.contains("▄"))
+
+    // Oversized input (>230 bytes) returns a typed QrError
+    let big = "a".repeat(240)
+    assert((try encode_qr(big)).is_err())
+}

@@ -1,0 +1,21 @@
+# Maintainer: melqtx <melqtx@users.noreply.github.com>
+# Prebuilt native Blood binary package for Arch Linux (x86_64 & aarch64).
+# Update pkgver and sha256sums_* from the GitHub Release SHA256SUMS.txt before publishing.
+pkgname=tork-bin
+pkgver=0.7.0
+pkgrel=1
+pkgdesc="Terminal torrent search and download client (native Blood binary)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/melqtx/tork"
+license=('MIT')
+depends=('glibc')
+provides=('tork')
+conflicts=('tork')
+source_x86_64=("${pkgname}-${pkgver}-amd64.tar.gz::${url}/releases/download/v${pkgver}/tork-linux-amd64.tar.gz")
+source_aarch64=("${pkgname}-${pkgver}-arm64.tar.gz::${url}/releases/download/v${pkgver}/tork-linux-arm64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/tork" "${pkgdir}/usr/bin/tork"
+}

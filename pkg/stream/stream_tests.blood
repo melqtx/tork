@@ -1,0 +1,122 @@
+namespace stream
+
+test "pick_video_file skips samples and picks largest video" {
+    let files: Vec<FileEntry> = [
+        FileEntry { path: "Movie/Sample/sample.mkv", size: 50 * core.MIB },
+        FileEntry { path: "Movie/Movie.2025.1080p.mkv", size: 4 * core.GIB },
+        FileEntry { path: "Movie/Movie.2025.1080p.en.srt", size: 48 * core.KIB },
+        FileEntry { path: "Movie/Movie.2025.1080p.fr.srt", size: 48 * core.KIB },
+    ]
+    assert(pick_video_file(files) == .Some(1))
+    assert(pick_subtitle_file(files, "Movie/Movie.2025.1080p.mkv") == .Some(2))
+    assert(needs_remux("Movie.2025.1080p.mkv"))
+    assert(!needs_remux("Movie.2025.1080p.mp4"))
+}
+
+test "srt_to_vtt converts timestamps and strips numeric indices" {
+    let srt = "1\r\n00:00:01,500 --> 00:00:04,250\r\nHello world!\r\n\r\n2\r\n00:00:05,000 --> 00:00:07,000\r\nSecond cue\r\n"
+    let vtt = srt_to_vtt(srt)
+    assert(vtt.starts_with("WEBVTT\n\n"))
+    assert(vtt.contains("00:00:01.500 --> 00:00:04.250"))
+    assert(vtt.contains("Hello world!"))
+    assert(vtt.contains("00:00:05.000 --> 00:00:07.000"))
+}
+
+test "parse_byte_range handles explicit, open-ended, suffix, and invalid ranges" {
+    assert(parse_byte_range("bytes=0-1023", 4096) == .Some(ByteRange { start: 0, end: 1023 }))
+    assert(parse_byte_range("bytes=1000-", 4096) == .Some(ByteRange { start: 1000, end: 4095 }))
+    assert(parse_byte_range("bytes=-500", 4096) == .Some(ByteRange { start: 3596, end: 4095 }))
+    assert(parse_byte_range("bytes=0-99999", 4096) == .Some(ByteRange { start: 0, end: 4095 }))
+    assert(parse_byte_range("bytes=5000-6000", 4096) is .None)
+    assert(parse_byte_range("bytes=0-10, 20-30", 4096) is .None)
+}
+
+test "build_media_headers and ffmpeg remux args format 206 Partial Content cleanly" {
+    let hdr = build_media_headers("video/mp4", 1000, .Some(ByteRange { start: 100, end: 199 }))
+    assert(hdr.starts_with("HTTP/1.1 206 Partial Content\r\n"))
+    assert(hdr.contains("Content-Range: bytes 100-199/1000\r\n"))
+    assert(hdr.contains("Content-Length: 100\r\n"))
+
+    let args = build_ffmpeg_remux_args("/tmp/movie.mkv")
+    assert(args.contains("-movflags"))
+    assert(args.contains("pipe:1"))
+    assert(format_hex_u64(0) == "0")
+    assert(format_hex_u64(255) == "ff")
+    assert(format_hex_u64(65536) == "10000")
+}
+
+test "DLNA SSDP parser and AVTransport SOAP builder resolve TV endpoints" {
+    let ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.50:8008/ssdp/device-desc.xml\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
+    assert(parse_ssdp_location(ssdp) == .Some("http://192.168.1.50:8008/ssdp/device-desc.xml"))
+
+    let xml = "<root><device><friendlyName>Living Room TV</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/AVTransport1</controlURL></service></serviceList></device></root>"
+    assert(parse_av_transport_control(xml, "http://192.168.1.50:8008/desc.xml") == .Some(("Living Room TV", "http://192.168.1.50:8008/upnp/control/AVTransport1")))
+
+    let soap = build_set_av_transport_soap("http://192.168.1.4:47919/video?a=1&b=2", "Dune <4K>")
+    assert(soap.contains("SetAVTransportURI"))
+    assert(soap.contains("a=1&amp;b=2"))
+    assert(soap.contains("Dune &amp;lt;4K&amp;gt;"))
+}
+
+test "parse_mp4_duration_secs extracts exact runtime from mvhd v0 and v1 boxes" {
+    // v0 mvhd: timescale=1000, duration=9972000 -> 9972.0s (2:46:12)
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(108u32)
+    b.push_str("mvhd")
+    b.push_u32_be(0u32) // version 0 + flags
+    b.push_u32_be(0u32) // creation_time
+    b.push_u32_be(0u32) // modification_time
+    b.push_u32_be(1000u32) // timescale
+    b.push_u32_be(9972000u32) // duration
+    for _ in 0..80 { b.push_byte(0u8) }
+    let d0 = parse_mp4_duration_secs(b.view_of()) ?? 0.0
+    assert(d0 > 9971.9 && d0 < 9972.1)
+
+    // v1 mvhd: timescale=90000, duration=486000000 -> 5400.0s (1:30:00)
+    let b1 = std.bytes.Bytes.new()
+    b1.push_u32_be(120u32)
+    b1.push_str("mvhd")
+    b1.push_byte(1u8); b1.push_byte(0u8); b1.push_byte(0u8); b1.push_byte(0u8)
+    b1.push_u64_be(0u64) // creation
+    b1.push_u64_be(0u64) // modification
+    b1.push_u32_be(90000u32)
+    b1.push_u64_be(486000000u64)
+    for _ in 0..80 { b1.push_byte(0u8) }
+    let d1 = parse_mp4_duration_secs(b1.view_of()) ?? 0.0
+    assert(d1 > 5399.9 && d1 < 5400.1)
+}
+
+test "parse_mkv_duration_secs extracts exact runtime from Matroska EBML Info header" {
+    // EBML magic + Info (0x1549A966) containing TimestampScale=1_000_000 + Duration=5400000.0 (f64) -> 5400.0s
+    let b = std.bytes.Bytes.new()
+    // EBML header magic
+    b.push_byte(0x1Au8); b.push_byte(0x45u8); b.push_byte(0xDFu8); b.push_byte(0xA3u8)
+    b.push_byte(0x80u8)
+    // Segment Info ID: 15 49 A9 66, VINT size: 0x80 | 18 = 0x92
+    b.push_byte(0x15u8); b.push_byte(0x49u8); b.push_byte(0xA9u8); b.push_byte(0x66u8)
+    b.push_byte(0x92u8)
+    // TimestampScale (0x2A D7 B1), len 3 (0x83), val 0x0F 42 40 (1,000,000 ns) -> 7 bytes
+    b.push_byte(0x2Au8); b.push_byte(0xD7u8); b.push_byte(0xB1u8)
+    b.push_byte(0x83u8)
+    b.push_byte(0x0Fu8); b.push_byte(0x42u8); b.push_byte(0x40u8)
+    // Duration (0x44 89), len 8 (0x88), IEEE-754 f64 BE for 5400000.0 = 0x4154997000000000 -> 11 bytes
+    b.push_byte(0x44u8); b.push_byte(0x89u8)
+    b.push_byte(0x88u8)
+    b.push_u64_be(0x4154997000000000u64)
+    for _ in 0..16 { b.push_byte(0u8) }
+    let secs = parse_mkv_duration_secs(b.view_of()) ?? 0.0
+    assert(secs > 5399.9 && secs < 5400.1)
+}
+
+test "build_ffmpeg_remux_args puts -ss before -i for server-side seeking" {
+    let args = build_ffmpeg_remux_args("http://127.0.0.1:47919/api/media/live?hash=abc", false, 2740.0)
+    assert(args.contains("-ss"))
+    assert(args.contains("2740"))
+    let ss_idx: u64 = 999
+    let i_idx: u64 = 999
+    for k in 0..args.len() {
+        if args[k] == "-ss" { ss_idx = k }
+        if args[k] == "-i" { i_idx = k }
+    }
+    assert(ss_idx < i_idx)
+}

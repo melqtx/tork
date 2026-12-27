@@ -1,0 +1,538 @@
+/// Media file classification, subtitle conversion, HTTP Range parsing, and
+/// local video player launcher (IINA, mpv, VLC, ffmpeg discovery).
+/// Mirrors internal/stream/stream.go.
+namespace stream
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub path: str
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn ByteRange.len(r: ByteRange) -> u64 { r.end - r.start + 1 }
+
+/// Reports whether `path` has a playable video extension.
+pub fn is_video_path(path: str) -> bool {
+    match file_ext_lower(path) {
+        ".mkv" | ".mp4" | ".m4v" | ".avi" | ".mov" | ".webm"
+        | ".ts" | ".m2ts" | ".flv" | ".wmv" | ".mpg" | ".mpeg" | ".ogv" => true,
+        _ => false,
+    }
+}
+
+/// Reports whether browsers typically need live ffmpeg fMP4 remuxing to play `path`.
+pub fn needs_remux(path: str) -> bool {
+    match file_ext_lower(path) {
+        ".mp4" | ".m4v" | ".webm" | ".mov" => false,
+        _ => true,
+    }
+}
+
+pub fn is_subtitle_path(path: str) -> bool {
+    match file_ext_lower(path) {
+        ".srt" | ".ass" | ".ssa" | ".vtt" => true,
+        _ => false,
+    }
+}
+
+pub fn mime_type_for_path(path: str) -> str {
+    match file_ext_lower(path) {
+        ".mp4" | ".m4v" => "video/mp4",
+        ".mkv" => "video/x-matroska",
+        ".webm" => "video/webm",
+        ".mov" => "video/quicktime",
+        ".avi" => "video/x-msvideo",
+        ".ts" | ".m2ts" => "video/mp2t",
+        ".vtt" => "text/vtt; charset=utf-8",
+        ".srt" => "application/x-subrip; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn is_sample_name(path: str) -> bool {
+    let low = core.to_ascii_lower(basename(path))
+    low.contains("sample") || low.contains("trailer") || low.contains("featurette")
+        || low.contains("bonus") || low.contains("extra")
+}
+
+/// Selects the primary video file index: largest non-sample video file,
+/// falling back to the largest sample clip if no main video exists.
+pub fn pick_video_file(files: [FileEntry]) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_len: u64 = 0
+    let sample_idx: Option<u64> = .None
+    let sample_len: u64 = 0
+
+    for i in 0..files.len() {
+        if !is_video_path(files[i].path) { continue }
+        let sz = files[i].size
+        if is_sample_name(files[i].path) {
+            if sample_idx is .None || sz > sample_len {
+                sample_idx = .Some(i)
+                sample_len = sz
+            }
+            continue
+        }
+        if best_idx is .None || sz > best_len {
+            best_idx = .Some(i)
+            best_len = sz
+        }
+    }
+    if best_idx is .Some(_) { best_idx } else { sample_idx }
+}
+
+/// Selects the best matching subtitle file for `video_path`, preferring stem
+/// matches, English tracks, and SRT/VTT formats.
+pub fn pick_subtitle_file(files: [FileEntry], video_path: str) -> Option<u64> {
+    let v_stem = core.to_ascii_lower(file_stem(basename(video_path)))
+    let best_idx: Option<u64> = .None
+    let best_score: i64 = -1
+
+    for i in 0..files.len() {
+        let p = files[i].path
+        if !is_subtitle_path(p) { continue }
+        let low = core.to_ascii_lower(p)
+        let ext = file_ext_lower(p)
+        let score: i64 = 1
+        if !v_stem.is_empty() && low.contains(v_stem) { score += 10 }
+        if low.contains("eng") || low.contains(".en.") || low.ends_with(".en${ext}") { score += 5 }
+        if ext == ".srt" || ext == ".vtt" { score += 2 }
+        if score > best_score {
+            best_score = score
+            best_idx = .Some(i)
+        }
+    }
+    best_idx
+}
+
+/// Converts a SubRip (.srt) subtitle file into browser-ready WebVTT.
+pub fn srt_to_vtt(srt: str) -> str {
+    let cleaned = srt.replace("\r\n", "\n").replace("\r", "\n")
+    if cleaned.trim().starts_with("WEBVTT") {
+        return cleaned
+    }
+    let out = std.bytes.Bytes.with_capacity(cleaned.len() + 16)
+    out.push_str("WEBVTT\n\n")
+    for line in cleaned.split("\n") {
+        let trimmed = line.trim()
+        // Convert SRT timestamp lines (`00:01:02,500 --> 00:01:04,000`) to `.` decimals.
+        if trimmed.contains("-->") {
+            out.push_str(trimmed.replace(",", "."))
+            out.push_byte('\n')
+        } else if is_all_digits(trimmed) && !trimmed.is_empty() {
+            // Skip numeric SRT cue indices.
+            continue
+        } else {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    (try out.to_str()).ok() ?? "WEBVTT\n\n"
+}
+
+/// Parses a single HTTP `Range: bytes=...` header against a file of `total` bytes.
+pub fn parse_byte_range(header: str, total: u64) -> Option<ByteRange> {
+    if total == 0 { return .None }
+    let s = core.to_ascii_lower(header.trim())
+    if !s.starts_with("bytes=") { return .None }
+    let spec = s[6..s.len()].trim()
+    // Reject multi-range specs for simplicity (callers fall back to 200 OK).
+    if spec.contains(",") { return .None }
+    let (start_s, end_s) = core.split_once(spec, "-")?
+
+    if start_s.is_empty() {
+        // Suffix range: `bytes=-500` -> last 500 bytes.
+        let suffix = (try std.num.parse_u64(end_s)).ok()?
+        if suffix == 0 { return .None }
+        let start = if suffix >= total { 0 } else { total - suffix }
+        return .Some(ByteRange { start, end: total - 1 })
+    }
+
+    let start = (try std.num.parse_u64(start_s)).ok()?
+    if start >= total { return .None }
+    let end: u64 = if end_s.is_empty() {
+        total - 1
+    } else {
+        let parsed_end = (try std.num.parse_u64(end_s)).ok()?
+        if parsed_end < start { return .None }
+        if parsed_end >= total { total - 1 } else { parsed_end }
+    }
+    .Some(ByteRange { start, end })
+}
+
+/// Locates `ffmpeg` in standard macOS, Linux, and Nix paths.
+pub fn find_ffmpeg() -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str; 6] = [
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+        "/snap/bin/ffmpeg",
+        "/nix/var/nix/profiles/default/bin/ffmpeg",
+        "/run/current-system/sw/bin/ffmpeg",
+    ]
+    for p in candidates {
+        if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Locates `ffprobe` alongside `ffmpeg` for fallback duration probing on AVI/TS files.
+pub fn find_ffprobe() -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str; 6] = [
+        "/opt/homebrew/bin/ffprobe",
+        "/usr/local/bin/ffprobe",
+        "/usr/bin/ffprobe",
+        "/snap/bin/ffprobe",
+        "/nix/var/nix/profiles/default/bin/ffprobe",
+        "/run/current-system/sw/bin/ffprobe",
+    ]
+    for p in candidates {
+        if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn read_be_u32(buf: [u8], off: u64) -> u64 {
+    (buf[off].to_u64() << 24) |
+    (buf[off + 1].to_u64() << 16) |
+    (buf[off + 2].to_u64() << 8) |
+    buf[off + 3].to_u64()
+}
+
+priv fn read_be_u64(buf: [u8], off: u64) -> u64 {
+    (read_be_u32(buf, off) << 32) | read_be_u32(buf, off + 4)
+}
+
+priv fn pow2_f64(exp: i64) -> f64 {
+    let v = 1.0
+    if exp >= 0 {
+        let i: i64 = 0
+        while i < exp { v = v * 2.0; i += 1 }
+    } else {
+        let i: i64 = 0
+        while i > exp { v = v * 0.5; i -= 1 }
+    }
+    v
+}
+
+priv fn decode_ieee754_be_f32(buf: [u8], off: u64) -> f64 {
+    let bits = read_be_u32(buf, off)
+    let sign = if (bits >> 31) != 0 { -1.0 } else { 1.0 }
+    let exp_raw = ((bits >> 23) & 0xFF).to_i64()
+    let frac = bits & 0x7FFFFF
+    if exp_raw == 0 || exp_raw == 255 { return 0.0 }
+    let mant = 1.0 + (frac.to_f64() / 8388608.0)
+    sign * mant * pow2_f64(exp_raw - 127)
+}
+
+priv fn decode_ieee754_be_f64(buf: [u8], off: u64) -> f64 {
+    let bits = read_be_u64(buf, off)
+    let sign = if (bits >> 63) != 0 { -1.0 } else { 1.0 }
+    let exp_raw = ((bits >> 52) & 0x7FF).to_i64()
+    let frac = bits & 0xFFFFFFFFFFFFF
+    if exp_raw == 0 || exp_raw == 2047 { return 0.0 }
+    let mant = 1.0 + (frac.to_f64() / 4503599627370496.0)
+    sign * mant * pow2_f64(exp_raw - 1023)
+}
+
+/// Reads an EBML variable-length integer (VINT) at `off`.
+/// Returns `(value, bytes_consumed)` when valid.
+priv fn read_ebml_vint(buf: [u8], off: u64, mask_marker: bool) -> Option<(u64, u64)> {
+    if off >= buf.len() { return .None }
+    let first = buf[off]
+    if first == 0 { return .None }
+    let width: u64 = 1
+    let bit: u8 = 0x80
+    while (first & bit) == 0 && width < 8 {
+        bit = bit >> 1
+        width += 1
+    }
+    if (first & bit) == 0 || off + width > buf.len() { return .None }
+    let first_val: u64 = if mask_marker { (first & (bit - 1)).to_u64() } else { first.to_u64() }
+    let val = first_val
+    for k in 1..width {
+        val = (val << 8) | buf[off + k].to_u64()
+    }
+    .Some((val, width))
+}
+
+/// Parses exact movie duration (in seconds) from an MP4/M4V/MOV `mvhd` box
+/// inside `buf` (works on either a fast-start head slice or a tail `moov` slice).
+pub fn parse_mp4_duration_secs(buf: [u8]) -> Option<f64> {
+    if buf.len() < 40 { return .None }
+    let limit = buf.len() - 32
+    let i: u64 = 4
+    while i < limit {
+        // Match ASCII "mvhd" (0x6D 0x76 0x68 0x64)
+        if buf[i] == 0x6D && buf[i + 1] == 0x76 && buf[i + 2] == 0x68 && buf[i + 3] == 0x64 {
+            let box_size = read_be_u32(buf, i - 4)
+            if box_size >= 32 && box_size <= 256 {
+                let p = i + 4
+                let ver = buf[p]
+                if buf[p + 1] == 0 && buf[p + 2] == 0 && buf[p + 3] == 0 {
+                    if ver == 0 && p + 20 <= buf.len() {
+                        let ts = read_be_u32(buf, p + 12)
+                        let dur = read_be_u32(buf, p + 16)
+                        if ts > 0 && dur > 0 {
+                            let secs = dur.to_f64() / ts.to_f64()
+                            if secs > 0.5 && secs < 864000.0 { return .Some(secs) }
+                        }
+                    } else if ver == 1 && p + 32 <= buf.len() {
+                        let ts = read_be_u32(buf, p + 20)
+                        let dur = read_be_u64(buf, p + 24)
+                        if ts > 0 && dur > 0 {
+                            let secs = dur.to_f64() / ts.to_f64()
+                            if secs > 0.5 && secs < 864000.0 { return .Some(secs) }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses exact movie duration (in seconds) from a Matroska/WebM EBML `Info`
+/// element (`0x1549A966` → `TimestampScale` `0x2AD7B1` + `Duration` `0x4489`).
+pub fn parse_mkv_duration_secs(buf: [u8]) -> Option<f64> {
+    if buf.len() < 32 { return .None }
+    // Verify EBML header magic 0x1A 0x45 0xDF 0xA3
+    if buf[0] != 0x1A || buf[1] != 0x45 || buf[2] != 0xDF || buf[3] != 0xA3 {
+        return .None
+    }
+    let limit = buf.len() - 8
+    let i: u64 = 4
+    while i < limit {
+        // Match Matroska Info element ID: 0x15 0x49 0xA9 0x66
+        if buf[i] == 0x15 && buf[i + 1] == 0x49 && buf[i + 2] == 0xA9 && buf[i + 3] == 0x66 {
+            if read_ebml_vint(buf, i + 4, true) is .Some((info_len, sz_w)) {
+                let pos = i + 4 + sz_w
+                let end = if pos + info_len < buf.len() { pos + info_len } else { buf.len() }
+                let ts_scale: u64 = 1_000_000
+                let raw_dur = 0.0
+                let has_dur = false
+                while pos < end {
+                    let .Some((eid, id_w)) = read_ebml_vint(buf, pos, false) else { break }
+                    pos += id_w
+                    let .Some((elen, len_w)) = read_ebml_vint(buf, pos, true) else { break }
+                    pos += len_w
+                    if pos + elen > end { break }
+                    if eid == 0x2AD7B1 && elen >= 1 && elen <= 8 {
+                        let v: u64 = 0
+                        for k in 0..elen {
+                            v = (v << 8) | buf[pos + k].to_u64()
+                        }
+                        if v > 0 { ts_scale = v }
+                    } else if eid == 0x4489 {
+                        if elen == 4 {
+                            raw_dur = decode_ieee754_be_f32(buf, pos)
+                            has_dur = true
+                        } else if elen == 8 {
+                            raw_dur = decode_ieee754_be_f64(buf, pos)
+                            has_dur = true
+                        }
+                    }
+                    pos += elen
+                }
+                if has_dur && raw_dur > 0.0 {
+                    let secs = raw_dur * (ts_scale.to_f64() / 1_000_000_000.0)
+                    if secs > 0.5 && secs < 864000.0 { return .Some(secs) }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Probes total media runtime (in seconds) directly from the video file's header
+/// or tail `moov` atom using `read_at` (zero full-file reads, `<1 ms`, no external
+/// tools needed for MKV/WebM/MP4/MOV), falling back to `ffprobe` if installed.
+pub fn probe_duration_secs(path: str) -> f64 needs { std.sys.Fs, std.sys.Process } {
+    if path.trim().is_empty() { return 0.0 }
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return 0.0 }
+    let total = st.len
+    if total < 64 { return 0.0 }
+
+    let .Some(fd) = (try std.sys.Fs.open(path, std.sys.OpenHow.Read)).ok() else { return 0.0 }
+    let head_len = if total < 256 * core.KIB { total } else { 256 * core.KIB }
+    let head = std.bytes.Bytes.with_capacity(head_len)
+    let _ = (try std.sys.Fs.read_at(fd, 0, head_len, mut head)).ok()
+    let head_view = head.view_of()
+    if parse_mkv_duration_secs(head_view) is .Some(secs) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        return secs
+    }
+    if parse_mp4_duration_secs(head_view) is .Some(secs) {
+        let _ = (try std.sys.Fs.close(move fd)).ok()
+        return secs
+    }
+    if total > head_len {
+        let tail_len = if total < 2 * core.MIB { total } else { 2 * core.MIB }
+        let tail_off = total - tail_len
+        let tail = std.bytes.Bytes.with_capacity(tail_len)
+        let _ = (try std.sys.Fs.read_at(fd, tail_off, tail_len, mut tail)).ok()
+        if parse_mp4_duration_secs(tail.view_of()) is .Some(secs) {
+            let _ = (try std.sys.Fs.close(move fd)).ok()
+            return secs
+        }
+    }
+    let _ = (try std.sys.Fs.close(move fd)).ok()
+
+    // Fallback to ffprobe for containers like AVI/TS when installed.
+    if find_ffprobe() is .Some(ffp) {
+        let argv_s: [str; 8] = [
+            ffp, "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path.clone(),
+        ]
+        let raw_argv: Vec<std.bytes.Bytes> = Vec.with_capacity(8)
+        for a in argv_s {
+            let b = std.bytes.Bytes.new()
+            b.push_str(a)
+            raw_argv.push(move b)
+        }
+        let raw_cmd = std.sys.RawCommand { argv: move raw_argv, cwd: "" }
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        if (try std.sys.spawn_stdout_raw(raw_cmd, opts)).ok() is .Some(child) {
+            let out = std.bytes.Bytes.with_capacity(64)
+            let _ = (try child.read_some(mut out)).ok()
+            let _ = (try std.sys.ReadPipeChild.close(move child)).ok()
+            let s = ((try out.to_str()).ok() ?? "").trim()
+            if (try std.num.parse_f64(s)).ok() is .Some(d) {
+                if d > 0.5 && d < 864000.0 { return d }
+            }
+        }
+    }
+    0.0
+}
+
+/// Detects an installed local video player (respecting optional user preference
+/// like `"iina"`, `"mpv"`, or `"vlc"`).
+pub fn detect_player(pref: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let wanted = core.to_ascii_lower(pref.trim())
+    let order: [str; 3] = match wanted {
+        "mpv" => ["mpv", "iina", "vlc"],
+        "vlc" => ["vlc", "iina", "mpv"],
+        _ => ["iina", "mpv", "vlc"],
+    }
+    for name in order {
+        if find_player_bin(name) is .Some(bin) {
+            return .Some((name.clone(), bin))
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct PlayTarget {
+    pub stream_url: str
+    pub title: str = ""
+    pub subtitle_url: str = ""
+}
+
+/// Launches the detected player targeting `target.stream_url` with optional subtitle URL.
+pub fn launch_player(pref: str, target: PlayTarget) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let (name, bin) = detect_player(pref)?
+    let cmd = std.sys.command(bin)
+    match name {
+        "iina" => {
+            std.sys.arg(mut cmd, "--no-stdin")
+            if !target.subtitle_url.is_empty() {
+                std.sys.arg(mut cmd, "--mpv-sub-file=${target.subtitle_url}")
+            }
+            std.sys.arg(mut cmd, target.stream_url)
+        }
+        "mpv" => {
+            if !target.title.is_empty() {
+                std.sys.arg(mut cmd, "--force-media-title=${target.title}")
+            }
+            if !target.subtitle_url.is_empty() {
+                std.sys.arg(mut cmd, "--sub-file=${target.subtitle_url}")
+            }
+            std.sys.arg(mut cmd, target.stream_url)
+        }
+        _ => {
+            std.sys.arg(mut cmd, target.stream_url)
+        }
+    }
+    let _ = (try std.sys.Process.run_status(cmd)).ok()
+    .Some(name)
+}
+
+priv fn find_player_bin(name: str) -> Option<str> needs { std.sys.Fs } {
+    match name {
+        "iina" => {
+            let paths: [str; 3] = [
+                "/Applications/IINA.app/Contents/MacOS/iina-cli",
+                "/opt/homebrew/bin/iina",
+                "/usr/local/bin/iina",
+            ]
+            for p in paths { if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) } }
+            .None
+        }
+        "mpv" => {
+            let paths: [str; 4] = [
+                "/opt/homebrew/bin/mpv",
+                "/usr/local/bin/mpv",
+                "/usr/bin/mpv",
+                "/Applications/mpv.app/Contents/MacOS/mpv",
+            ]
+            for p in paths { if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) } }
+            .None
+        }
+        "vlc" => {
+            let paths: [str; 4] = [
+                "/Applications/VLC.app/Contents/MacOS/VLC",
+                "/opt/homebrew/bin/vlc",
+                "/usr/local/bin/vlc",
+                "/usr/bin/vlc",
+            ]
+            for p in paths { if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn basename(p: str) -> str {
+    match core.rsplit_once(p, "/") {
+        .Some((_, tail)) => tail,
+        .None => p.clone(),
+    }
+}
+
+priv fn file_ext_lower(p: str) -> str {
+    let base = basename(p)
+    match core.rsplit_once(base, ".") {
+        .Some((_, ext)) => ".${core.to_ascii_lower(ext)}",
+        .None => "",
+    }
+}
+
+priv fn file_stem(base: str) -> str {
+    match core.rsplit_once(base, ".") {
+        .Some((stem, _)) => stem,
+        .None => base.clone(),
+    }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}

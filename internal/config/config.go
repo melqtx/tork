@@ -120,6 +120,7 @@ type Config struct {
 	TorrentInterface      string                    `yaml:"torrent_interface,omitempty"`
 	StorageMode           string                    `yaml:"storage_mode,omitempty"`
 	WatchDir              string                    `yaml:"watch_dir,omitempty"`
+	Updates               string                    `yaml:"updates,omitempty"`
 	RSSRules              []RSSRuleConfig           `yaml:"rss_rules,omitempty"`
 	Ranking               rank.Weights              `yaml:"ranking"`
 	Autopilot             AutopilotConfig           `yaml:"autopilot"`
@@ -161,6 +162,90 @@ func (c *Config) AutopilotHistoryPath() string { return filepath.Join(c.dir, "au
 func (c *Config) MetadataCacheDir() string     { return filepath.Join(c.dir, "metainfo") }
 func (c *Config) PieceCompletionDir() string   { return c.dir }
 func (c *Config) ProxyRuntime() *proxy.Runtime { return c.proxyRuntime }
+
+// UpdatesMode returns the normalized self-update policy: "auto", "notify", or "off".
+// Missing or unrecognized values default to "auto".
+func (c *Config) UpdatesMode() string {
+	if c == nil {
+		return "auto"
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Updates)) {
+	case "notify":
+		return "notify"
+	case "off", "false", "disabled", "none":
+		return "off"
+	default:
+		return "auto"
+	}
+}
+
+// ValidateUpdatesMode validates and normalizes an updates mode string.
+func ValidateUpdatesMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "auto":
+		return "auto", nil
+	case "notify":
+		return "notify", nil
+	case "off":
+		return "off", nil
+	default:
+		return "", fmt.Errorf("invalid updates mode %q (choose auto, notify, or off)", raw)
+	}
+}
+
+// SetUpdatesMode persists the top-level `updates` setting in dir/config.yaml
+// while preserving unrelated comments and keys.
+func SetUpdatesMode(dir, raw string) (string, error) {
+	mode, err := ValidateUpdatesMode(raw)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "config.yaml")
+	data, perm, exists, err := readEditableConfig(path)
+	if err != nil {
+		return "", err
+	}
+	var doc yaml.Node
+	if exists {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return "", errors.New("config is invalid YAML; fix it before changing updates mode")
+		}
+	} else {
+		defaults := Default(dir)
+		defaults.Updates = mode
+		seed, err := yaml.Marshal(defaults)
+		if err != nil {
+			return "", err
+		}
+		if err := yaml.Unmarshal(seed, &doc); err != nil {
+			return "", err
+		}
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return "", errors.New("config root must be a YAML mapping")
+	}
+	root := doc.Content[0]
+	idx := mappingKey(root, "updates")
+	if idx >= 0 {
+		v := root.Content[idx+1]
+		v.Kind, v.Tag, v.Value, v.Style = yaml.ScalarNode, "!!str", mode, 0
+	} else {
+		root.Content = append(root.Content,
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "updates"},
+			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: mode},
+		)
+	}
+	if !exists {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		perm = 0o644
+	}
+	if err := writeYAMLAtomic(path, &doc, perm); err != nil {
+		return "", err
+	}
+	return mode, nil
+}
 
 // ProxyError is the proxy misconfiguration a read-only load tolerated so that
 // diagnostics can describe it. It is always nil after Load/LoadFrom, which

@@ -1,0 +1,102 @@
+/// Seed ratio / seed time enforcement and post-download completion hooks.
+namespace daemon
+
+@derive(Copy, Eq, Show)
+pub struct SeedPolicy {
+    pub max_ratio: f64 = 0.0
+    pub max_seed_seconds: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct CompleteEvent {
+    pub name: str
+    pub path: str
+    pub category: str
+    pub info_hash: str
+}
+
+/// Reports whether a seeding torrent has reached its configured ratio or time cap.
+pub fn should_stop_seeding(
+    total_upload: u64,
+    total_download: u64,
+    seeding_seconds: u64,
+    policy: SeedPolicy,
+) -> bool {
+    if policy.max_seed_seconds > 0 && seeding_seconds >= policy.max_seed_seconds {
+        return true
+    }
+    if policy.max_ratio > 0.0 && total_download > 0 {
+        let ratio = total_upload.to_f64() / total_download.to_f64()
+        if ratio >= policy.max_ratio {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs an optional user shell hook when a download completes, substituting
+/// `{name}`, `{path}`, `{category}`, and `{hash}` safely via `/bin/sh -c`.
+pub fn run_on_complete_hook(command_template: str, event: CompleteEvent) -> bool needs { std.sys.Process } {
+    let tpl = command_template.trim()
+    if tpl.is_empty() { return true }
+    let expanded = tpl
+        .replace("{name}", shell_quote(event.name))
+        .replace("{path}", shell_quote(event.path))
+        .replace("{category}", shell_quote(event.category))
+        .replace("{hash}", shell_quote(event.info_hash))
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, expanded)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    match (try std.sys.Process.run_status(cmd)).ok() {
+        .Some(out) => out.status is .Code { code: 0 },
+        .None => false,
+    }
+}
+
+priv fn shell_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\\''")
+    "'${escaped}'"
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuietWindow {
+    pub start_minute: u64
+    pub end_minute: u64
+}
+
+/// Parses a `HH:MM-HH:MM` bandwidth-schedule window (e.g. `"09:00-18:00"` or
+/// overnight `"22:30-07:00"`).
+pub fn parse_quiet_hours(spec: str) -> Option<QuietWindow> {
+    let s = spec.trim()
+    let .Some((lhs, rhs)) = core.split_once(s, "-") else { return .None }
+    let .Some(start_minute) = parse_hhmm(lhs.trim()) else { return .None }
+    let .Some(end_minute) = parse_hhmm(rhs.trim()) else { return .None }
+    if start_minute == end_minute { return .None }
+    .Some(QuietWindow { start_minute, end_minute })
+}
+
+/// Reports whether `minute_of_day` (`0..1440`) falls inside `window`, supporting
+/// both same-day (`09:00-18:00`) and midnight-wrapping (`22:00-07:00`) ranges.
+pub fn is_in_quiet_window(minute_of_day: u64, window: QuietWindow) -> bool {
+    if window.start_minute < window.end_minute {
+        minute_of_day >= window.start_minute && minute_of_day < window.end_minute
+    } else {
+        minute_of_day >= window.start_minute || minute_of_day < window.end_minute
+    }
+}
+
+/// Returns current local minute-of-day (`0..1440`) for quiet-hours enforcement.
+pub fn current_local_minute_of_day() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let dt = (try std.time.local(now)).ok() ?? std.time.utc(now)
+    dt.time.hour.to_u64() * 60 + dt.time.minute.to_u64()
+}
+
+priv fn parse_hhmm(s: str) -> Option<u64> {
+    let .Some((h_s, m_s)) = core.split_once(s, ":") else { return .None }
+    let .Some(h) = (try std.num.parse_u64(h_s)).ok() else { return .None }
+    let .Some(m) = (try std.num.parse_u64(m_s)).ok() else { return .None }
+    if h >= 24 || m >= 60 { return .None }
+    .Some(h * 60 + m)
+}

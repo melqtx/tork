@@ -1,0 +1,4 @@
+/// Pure types, parsers, and rules shared across tork: version comparison,
+/// torrent intake classification, safe path checks, and byte/rate units.
+/// Zero IO, clock, or network capabilities.
+Package { name: "core", caps: [] }

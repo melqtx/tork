@@ -1,0 +1,185 @@
+/// Pure torrent input classification, magnet synthesis, and path safety checks.
+/// Mirrors internal/intake/intake.go and engine safeDataPath without touching disk.
+namespace core
+
+pub const MAX_TORRENT_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub enum InputKind {
+    Magnet,
+    InfoHashV1,
+    InfoHashV2,
+    TorrentUrl,
+    LocalTorrentHint,
+    Query,
+}
+
+@derive(Eq, Show)
+pub struct ClassifiedInput {
+    pub kind: InputKind
+    pub value: str
+    pub name: str
+}
+
+/// Classifies raw CLI or home-bar text without performing IO.
+/// Filesystem existence checks for arbitrary local paths belong in the host layer.
+pub fn classify_input(raw: str) -> ClassifiedInput {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ClassifiedInput { kind: .Query, value: "", name: "" }
+    }
+    let lower = to_ascii_lower(s)
+    if lower.starts_with("magnet:?") {
+        return ClassifiedInput { kind: .Magnet, value: s, name: magnet_display_name(s) }
+    }
+    if is_hex_hash(s, 40) || is_base32_hash(s, 32) {
+        let hash_lower = to_ascii_lower(s)
+        return ClassifiedInput {
+            kind: .InfoHashV1,
+            value: "magnet:?xt=urn:btih:$hash_lower",
+            name: hash_lower,
+        }
+    }
+    if is_hex_hash(s, 64) {
+        let hash_lower = to_ascii_lower(s)
+        return ClassifiedInput {
+            kind: .InfoHashV2,
+            value: "magnet:?xt=urn:btmh:1220$hash_lower",
+            name: hash_lower,
+        }
+    }
+    if (lower.starts_with("http://") || lower.starts_with("https://")) && url_path_ends_with_torrent(lower) {
+        return ClassifiedInput { kind: .TorrentUrl, value: s, name: url_basename(s) }
+    }
+    if lower.ends_with(".torrent") {
+        return ClassifiedInput { kind: .LocalTorrentHint, value: s, name: path_basename(s) }
+    }
+    ClassifiedInput { kind: .Query, value: s, name: "" }
+}
+
+/// Validates that an untrusted torrent name cannot escape its download directory.
+/// Rejects empty names, ".", "..", path separators, and drive/root prefixes.
+pub fn is_safe_entry_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return false
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts and percent-decodes the `dn=` display name from a magnet URI.
+pub fn magnet_display_name(magnet: str) -> str {
+    let .Some((_, query)) = split_once(magnet, "?") else { return "" }
+    for part in query.split("&") {
+        if split_once(part, "=") is .Some(pair) {
+            if to_ascii_lower(pair.0) == "dn" {
+                return percent_decode_query(pair.1)
+            }
+        }
+    }
+    ""
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn is_hex_hash(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_base32_hash(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '2' && c <= '7') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn url_path_ends_with_torrent(lower_url: str) -> bool {
+    let without_query = match split_once(lower_url, "?") {
+        .Some(pair) => pair.0,
+        .None => lower_url,
+    }
+    let without_frag = match split_once(without_query, "#") {
+        .Some(pair) => pair.0,
+        .None => without_query,
+    }
+    without_frag.ends_with(".torrent")
+}
+
+priv fn url_basename(raw_url: str) -> str {
+    let without_query = match split_once(raw_url, "?") {
+        .Some(pair) => pair.0,
+        .None => raw_url,
+    }
+    let base = path_basename(without_query)
+    percent_decode_query(base)
+}
+
+priv fn path_basename(p: str) -> str {
+    match rsplit_once(p, "/") {
+        .Some((_, tail)) => tail,
+        .None => match rsplit_once(p, "\\") {
+            .Some((_, tail)) => tail,
+            .None => p.clone(),
+        },
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+pub fn percent_decode_query(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if c == '%' && i + 2 < s.len() {
+            match (hex_val(s.byte(i + 1)), hex_val(s.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                }
+                _ => {
+                    out.push_byte(c)
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}

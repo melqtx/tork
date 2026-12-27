@@ -105,6 +105,12 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "update":
+			if err := runUpdate(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "tork:", err)
+				os.Exit(1)
+			}
+			return
 		case "-h", "--help", "help":
 			printHelp()
 			return
@@ -174,6 +180,7 @@ Usage:
   tork autopilot [--dry-run] [--headless] [--yes] [--evil] [-n N] [-d DIR] "query"
   tork doctor [--record] [--engine] [--proxy-check] [-d DIR]
   tork proxy tor|set [SOCKS5_URL]|off|status
+  tork update [--check] [--version vX.Y.Z] [--rollback] [--mode auto|notify|off]
   tork status [--json] | stop
   tork --version
 
@@ -190,6 +197,7 @@ Commands:
   autopilot   search, explain the best choices, then queue them
   doctor      read-only config, disk, state, and provider diagnostic
   proxy       configure or inspect strict SOCKS5 routing
+  update      update tork to the latest release (or rollback / set auto-update mode)
   status      show the background transfer session (macOS/Linux; supports --json)
   stop        save and stop the background transfer session
 

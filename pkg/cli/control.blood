@@ -1,0 +1,452 @@
+/// Standalone client CLI controls: `pause`, `resume`, `rm [--delete-files]`,
+/// `verify`/`recheck`, `open`, `config [list|get|set|path]`,
+/// `service [install|uninstall|status]`, and portable free-disk-space guard.
+namespace cli
+
+priv fn run_pause(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork pause <hash_prefix | all>")
+        return 2
+    }
+    run_transfer_op("pause", args[0], false)
+}
+
+priv fn run_resume(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork resume <hash_prefix | all>")
+        return 2
+    }
+    run_transfer_op("resume", args[0], false)
+}
+
+priv fn run_verify(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork verify <hash_prefix | all>")
+        return 2
+    }
+    run_transfer_op("recheck", args[0], false)
+}
+
+priv fn run_rm(args: [str]) -> u8 needs { std.sys.Host } {
+    let delete_files = false
+    let target = ""
+    for a in args {
+        if a == "--delete-files" || a == "--delete" || a == "-D" || a == "--data" {
+            delete_files = true
+        } else if target.is_empty() {
+            target = a.clone()
+        }
+    }
+    if target.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork rm <hash_prefix | all> [--delete-files]")
+        return 2
+    }
+    run_transfer_op("remove", target, delete_files)
+}
+
+priv fn run_transfer_op(op: str, key: str, delete_files: bool) -> u8 needs { std.sys.Host } {
+    let sock = daemon.ipc_socket_path(default_config_dir())
+    match daemon.ipc_call(sock, daemon.IpcRequest { op: op.clone(), hash: key.clone(), target: key.clone(), delete_files }) {
+        .Some(resp) if resp.ok => {
+            println("tork ${op}: ${resp.message}")
+            0
+        }
+        .Some(resp) => {
+            std.sys.Stdio.eprintln("tork ${op}: ${resp.message}")
+            1
+        }
+        .None => {
+            std.sys.Stdio.eprintln("tork ${op}: no daemon running (start with `tork daemon`)")
+            1
+        }
+    }
+}
+
+priv fn run_open(args: [str]) -> u8 needs { std.sys.Host } {
+    let cfg = config.load_read_only(default_config_dir())
+    let target_path = cfg.download_dir.clone()
+    if !args.is_empty() {
+        let key = core.to_ascii_lower(args[0].trim())
+        let sock = daemon.ipc_socket_path(cfg.dir)
+        if daemon.ipc_call(sock, daemon.IpcRequest { op: "status", target: "lite" }) is .Some(resp) {
+            for t in resp.transfers {
+                if core.to_ascii_lower(t.info_hash).starts_with(key) || core.to_ascii_lower(t.name).contains(key) {
+                    if !t.save_path.is_empty() { target_path = t.save_path.clone() }
+                    break
+                }
+            }
+        }
+    }
+    let opener = match std.os.target() {
+        .MacOs => "open",
+        .Linux => "xdg-open",
+        _ => {
+            println(target_path)
+            return 0
+        }
+    }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, target_path)
+    if (try std.sys.Process.run_status(cmd)).is_ok() {
+        println("Opened $target_path")
+        0
+    } else {
+        std.sys.Stdio.eprintln("tork open: could not launch $opener for $target_path")
+        1
+    }
+}
+
+// --- Zero-edit config CLI (`tork config [list|get|set|path]`) ---
+
+priv fn run_config(args: [str]) -> u8 needs { std.sys.Host } {
+    let dir = default_config_dir()
+    let cfg = config.load_read_only(dir)
+    if args.is_empty() || args[0] == "list" || args[0] == "show" {
+        println("config_path:       ${cfg.config_path()}")
+        println("download_dir:      ${cfg.download_dir}")
+        println("seed_after_complete: ${if cfg.seed_after_complete { "true" } else { "false" }}")
+        println("max_connections:   ${cfg.max_connections}")
+        println("min_free_gib:      ${cfg.min_free_gib}")
+        println("updates:           ${cfg.updates_mode()}")
+        println("player:            ${if cfg.player.is_empty() { "(auto)" } else { cfg.player }}")
+        println("torrent_interface: ${if cfg.torrent_interface.is_empty() { "(any)" } else { cfg.torrent_interface }}")
+        println("listen_interfaces: ${if cfg.listen_interfaces.is_empty() { "0.0.0.0:0,[::]:0" } else { cfg.listen_interfaces }}")
+        println("watch_dir:         ${if cfg.watch_dir.is_empty() { "(off)" } else { cfg.watch_dir }}")
+        println("max_seed_ratio:    ${cfg.max_seed_ratio}")
+        println("max_seed_minutes:  ${cfg.max_seed_minutes}")
+        println("quiet_hours:       ${if cfg.quiet_hours.is_empty() { "(off)" } else { cfg.quiet_hours }}")
+        let p_disp = match (try cfg.proxy_route()) {
+            .Ok(r) if r.enabled => "${r.endpoint} (strict SOCKS5)",
+            .Ok(_) => "(direct)",
+            .Err(e) => "INVALID (${e.message})",
+        }
+        println("proxy.socks5:      $p_disp")
+        return 0
+    }
+    match args[0] {
+        "path" => {
+            println(cfg.config_path())
+            0
+        }
+        "get" => {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: tork config get <key>")
+                return 2
+            }
+            let k = core.to_ascii_lower(args[1].trim())
+            let v = match k {
+                "download_dir" => cfg.download_dir,
+                "seed_after_complete" => if cfg.seed_after_complete { "true" } else { "false" },
+                "max_connections" => "${cfg.max_connections}",
+                "min_free_gib" => "${cfg.min_free_gib}",
+                "updates" => cfg.updates_mode(),
+                "player" => cfg.player,
+                "torrent_interface" => cfg.torrent_interface,
+                "listen_interfaces" => cfg.listen_interfaces,
+                "watch_dir" => cfg.watch_dir,
+                "max_seed_ratio" => "${cfg.max_seed_ratio}",
+                "max_seed_minutes" => "${cfg.max_seed_minutes}",
+                "on_complete" => cfg.on_complete,
+                "quiet_hours" => cfg.quiet_hours,
+                "quiet_down_limit" => cfg.quiet_down_limit,
+                "quiet_up_limit" => cfg.quiet_up_limit,
+                "rss_url" => cfg.rss_url,
+                "proxy.socks5" => match (try cfg.proxy_route()) {
+                    .Ok(r) if r.enabled => r.endpoint,
+                    _ => "",
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("tork config: unknown key '${args[1]}'")
+                    return 1
+                }
+            }
+            println(v)
+            0
+        }
+        "set" => {
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("usage: tork config set <key> <value>")
+                return 2
+            }
+            match config.set_yaml_key(dir, args[1], args[2]) {
+                .Ok(_) => {
+                    let shown = if core.to_ascii_lower(args[1].trim()) == "proxy.socks5" {
+                        match (try config.parse_proxy(args[2])) {
+                            .Ok(r) if r.enabled => r.endpoint,
+                            _ => "(disabled)",
+                        }
+                    } else {
+                        args[2].clone()
+                    }
+                    println("Updated ${args[1]} = ${shown} (${cfg.config_path()})")
+                    0
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("tork config: $msg")
+                    1
+                }
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("usage: tork config [list | get <key> | set <key> <value> | path]")
+            2
+        }
+    }
+}
+
+// --- SOCKS5 Proxy CLI (`tork proxy [status|tor|set URL|off]`) ---
+
+priv fn run_proxy(args: [str]) -> u8 needs { std.sys.Host } {
+    let dir = default_config_dir()
+    let sub = if args.is_empty() { "status" } else { core.to_ascii_lower(args[0].trim()) }
+    match sub {
+        "status" | "show" => {
+            let cfg = config.load_read_only(dir)
+            match (try cfg.proxy_route()) {
+                .Ok(r) if r.enabled => {
+                    println("proxy.socks5: ${r.endpoint} (strict fail-closed SOCKS5h)")
+                    0
+                }
+                .Ok(_) => {
+                    println("proxy.socks5: off (direct)")
+                    0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("proxy.socks5: INVALID (${e.message})")
+                    1
+                }
+            }
+        }
+        "tor" => {
+            match config.set_yaml_key(dir, "proxy.socks5", "socks5h://127.0.0.1:9050") {
+                .Ok(_) => {
+                    println("Enabled local Tor SOCKS5h proxy (127.0.0.1:9050).")
+                    println("Restart the daemon (`tork stop && tork daemon`) to apply to live transfers.")
+                    0
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("tork proxy: $msg")
+                    1
+                }
+            }
+        }
+        "set" => {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: tork proxy set socks5://[user:pass@]host:port")
+                return 2
+            }
+            match config.set_yaml_key(dir, "proxy.socks5", args[1]) {
+                .Ok(_) => {
+                    let shown = match (try config.parse_proxy(args[1])) {
+                        .Ok(r) if r.enabled => r.endpoint,
+                        _ => "(disabled)",
+                    }
+                    println("Configured strict SOCKS5h proxy: $shown")
+                    println("Restart the daemon (`tork stop && tork daemon`) to apply to live transfers.")
+                    0
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("tork proxy: $msg")
+                    1
+                }
+            }
+        }
+        "off" | "disable" | "none" => {
+            match config.set_yaml_key(dir, "proxy.socks5", "") {
+                .Ok(_) => {
+                    println("Disabled SOCKS5 proxy (direct connections restored).")
+                    println("Restart the daemon (`tork stop && tork daemon`) to apply to live transfers.")
+                    0
+                }
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("tork proxy: $msg")
+                    1
+                }
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("usage: tork proxy [status | tor | set <socks5://host:port> | off]")
+            2
+        }
+    }
+}
+
+// --- Native Login Service Installer (`tork service install|uninstall|status`) ---
+
+priv fn run_service(args: [str]) -> u8 needs { std.sys.Host } {
+    let sub = if args.is_empty() { "status" } else { args[0] }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+
+    match std.os.target() {
+        .MacOs => {
+            let agents_dir = std.path.join(std.path.join(home, "Library"), "LaunchAgents")
+            let plist_path = std.path.join(agents_dir, "dev.tork.daemon.plist")
+            let log_dir = std.path.join(default_config_dir(), "logs")
+            match sub {
+                "status" => {
+                    let installed = std.sys.Fs.exists(plist_path) ?? false
+                    let sock = daemon.ipc_socket_path(default_config_dir())
+                    let live = daemon.ipc_call(sock, daemon.IpcRequest { op: "status", target: "lite" })
+                    println("LaunchAgent: ${if installed { "installed ($plist_path)" } else { "not installed" }}")
+                    match live {
+                        .Some(r) if r.ok => println("Daemon:      running (PID ${r.pid}, v${r.version})"),
+                        _ => println("Daemon:      stopped"),
+                    }
+                    0
+                }
+                "install" => {
+                    if exe.is_empty() {
+                        std.sys.Stdio.eprintln("tork service: could not resolve executable path")
+                        return 1
+                    }
+                    let _ = (try std.sys.Fs.make_dir_all(agents_dir)).ok()
+                    let _ = (try std.sys.Fs.make_dir_all(log_dir)).ok()
+                    let out_log = std.path.join(log_dir, "daemon.out.log")
+                    let err_log = std.path.join(log_dir, "daemon.err.log")
+                    let plist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.tork.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${exe}</string>
+    <string>daemon</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${out_log}</string>
+  <key>StandardErrorPath</key>
+  <string>${err_log}</string>
+</dict>
+</plist>
+"""
+                    if (try std.sys.write_text(plist_path, plist)).is_err() {
+                        std.sys.Stdio.eprintln("tork service: failed to write $plist_path")
+                        return 1
+                    }
+                    let load = std.sys.command("launchctl")
+                    std.sys.arg(mut load, "load")
+                    std.sys.arg(mut load, "-w")
+                    std.sys.arg(mut load, plist_path)
+                    let _ = (try std.sys.Process.run_status(load)).ok()
+                    println("Installed macOS LaunchAgent at $plist_path")
+                    println("tork daemon will now start automatically on login.")
+                    0
+                }
+                "uninstall" => {
+                    let unload = std.sys.command("launchctl")
+                    std.sys.arg(mut unload, "unload")
+                    std.sys.arg(mut unload, "-w")
+                    std.sys.arg(mut unload, plist_path)
+                    let _ = (try std.sys.Process.run_status(unload)).ok()
+                    let _ = (try std.sys.Fs.remove(plist_path)).ok()
+                    println("Uninstalled macOS LaunchAgent ($plist_path)")
+                    0
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("usage: tork service [install | uninstall | status]")
+                    2
+                }
+            }
+        }
+        .Linux => {
+            let unit_dir = std.path.join(std.path.join(std.path.join(home, ".config"), "systemd"), "user")
+            let unit_path = std.path.join(unit_dir, "tork.service")
+            match sub {
+                "status" => {
+                    let installed = std.sys.Fs.exists(unit_path) ?? false
+                    let sock = daemon.ipc_socket_path(default_config_dir())
+                    let live = daemon.ipc_call(sock, daemon.IpcRequest { op: "status", target: "lite" })
+                    println("systemd unit: ${if installed { "installed ($unit_path)" } else { "not installed" }}")
+                    match live {
+                        .Some(r) if r.ok => println("Daemon:       running (PID ${r.pid}, v${r.version})"),
+                        _ => println("Daemon:       stopped"),
+                    }
+                    0
+                }
+                "install" => {
+                    if exe.is_empty() {
+                        std.sys.Stdio.eprintln("tork service: could not resolve executable path")
+                        return 1
+                    }
+                    let _ = (try std.sys.Fs.make_dir_all(unit_dir)).ok()
+                    let unit = """
+[Unit]
+Description=tork BitTorrent daemon
+After=network-online.target
+
+[Service]
+ExecStart="${exe}" daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"""
+                    if (try std.sys.write_text(unit_path, unit)).is_err() {
+                        std.sys.Stdio.eprintln("tork service: failed to write $unit_path")
+                        return 1
+                    }
+                    let en = std.sys.command("systemctl")
+                    std.sys.arg(mut en, "--user")
+                    std.sys.arg(mut en, "enable")
+                    std.sys.arg(mut en, "--now")
+                    std.sys.arg(mut en, "tork.service")
+                    let _ = (try std.sys.Process.run_status(en)).ok()
+                    println("Installed systemd user service at $unit_path")
+                    0
+                }
+                "uninstall" => {
+                    let dis = std.sys.command("systemctl")
+                    std.sys.arg(mut dis, "--user")
+                    std.sys.arg(mut dis, "disable")
+                    std.sys.arg(mut dis, "--now")
+                    std.sys.arg(mut dis, "tork.service")
+                    let _ = (try std.sys.Process.run_status(dis)).ok()
+                    let _ = (try std.sys.Fs.remove(unit_path)).ok()
+                    println("Uninstalled systemd user service ($unit_path)")
+                    0
+                }
+                _ => {
+                    std.sys.Stdio.eprintln("usage: tork service [install | uninstall | status]")
+                    2
+                }
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("tork service: unsupported OS")
+            1
+        }
+    }
+}
+
+/// Returns available free bytes on the filesystem containing `path` using
+/// POSIX `df -Pk`, or `.None` if unavailable.
+priv fn free_disk_bytes(path: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    std.sys.arg(mut cmd, "-Pk")
+    std.sys.arg(mut cmd, path)
+    std.sys.timeout(mut cmd, 2_000_000_000)
+    let out = (try std.sys.Process.run_status(cmd)).ok()?
+    if !(out.status is .Code { code: 0 }) { return .None }
+    let lines = out.stdout.lines()
+    if lines.len() < 2 { return .None }
+    let cols: Vec<str> = []
+    for part in lines[1].split(" ") {
+        let t = part.trim()
+        if !t.is_empty() { cols.push(t) }
+    }
+    if cols.len() < 4 { return .None }
+    let avail_kib = (try std.num.parse_u64(cols[3])).ok()?
+    .Some(avail_kib * 1024)
+}

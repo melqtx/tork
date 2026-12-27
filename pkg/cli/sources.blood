@@ -1,0 +1,207 @@
+/// Bring-Your-Own-Sources CLI (`tork sources`, `tork sources add`, `add-rss`,
+/// `enable`, `disable`, `remove`) — auto-discovers Prowlarr, Jackett, and
+/// direct Torznab feeds into `~/.tork/config.yaml`.
+namespace cli
+
+priv fn run_sources(args: [str]) -> u8 needs { std.sys.Host, http.HostLookup, http.Client } {
+    if args.is_empty() {
+        return run_sources_list()
+    }
+    match args[0] {
+        "list" | "ls" => run_sources_list(),
+        "add" => run_sources_add(args[1..args.len()]),
+        "add-rss" => run_sources_add_rss(args[1..args.len()]),
+        "enable" => run_sources_toggle(args[1..args.len()], true),
+        "disable" => run_sources_toggle(args[1..args.len()], false),
+        "remove" | "rm" => run_sources_remove(args[1..args.len()]),
+        _ => {
+            std.sys.Stdio.eprintln("usage: tork sources [list | add <url> --key <key> | add-rss <name> <url> | enable <id> | disable <id> | remove <id>]")
+            2
+        }
+    }
+}
+
+priv fn run_sources_list() -> u8 needs { std.sys.Host } {
+    let cfg = config.load_read_only(default_config_dir())
+    println("ID                        NAME                      TYPE       STATUS")
+    let builtins: [(str, str); 4] = [
+        ("knaben", "Knaben"),
+        ("nyaa", "Nyaa"),
+        ("tpb", "The Pirate Bay"),
+        ("yts", "YTS"),
+    ]
+    for pair in builtins {
+        let st = if cfg.builtin_enabled(pair.0) { "enabled" } else { "disabled" }
+        let mirror = cfg.builtin_mirror(pair.0)
+        let extra = if mirror.is_empty() { "" } else { "  (${mirror})" }
+        println("${pad_col(pair.0, 26)}${pad_col(pair.1, 26)}${pad_col("builtin", 11)}${st}${extra}")
+    }
+    for id in cfg.providers.keys_view() {
+        if config.is_builtin_source(id) { continue }
+        if cfg.providers.get_view(id) is .Some(pc) {
+            let name = if pc.label.is_empty() { id.clone() } else { pc.label.clone() }
+            let kind = if pc.kind.is_empty() { "torznab" } else { pc.kind.clone() }
+            let st = if pc.enabled { "enabled" } else { "disabled" }
+            println("${pad_col(id, 26)}${pad_col(name, 26)}${pad_col(kind, 11)}${st}")
+        }
+    }
+    0
+}
+
+priv fn run_sources_add(args: [str]) -> u8 needs { std.sys.Host, http.HostLookup, http.Client } {
+    let raw_url = ""
+    let api_key = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if (a == "--key" || a == "-k") && i + 1 < args.len() {
+            api_key = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--key=") {
+            api_key = a[6..a.len()].clone()
+            i += 1
+        } else if raw_url.is_empty() {
+            raw_url = a.clone()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    if raw_url.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork sources add <prowlarr|jackett|torznab URL> --key <api_key>")
+        return 2
+    }
+
+    let cfg = config.load_read_only(default_config_dir())
+    let proxy = match (try cfg.proxy_route()) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("tork sources: proxy error: ${e.message}")
+            return 1
+        }
+    }
+
+    let disc = fetch.discover_indexers(proxy, raw_url, api_key)
+    if !disc.ok {
+        std.sys.Stdio.eprintln("tork sources: ${disc.error}")
+        return 1
+    }
+
+    let added: u64 = 0
+    let updated: u64 = 0
+    for ix in disc.indexers {
+        let existed = cfg.providers.contains(ix.id)
+        cfg.providers.insert(ix.id.clone(), config.ProviderConfig {
+            label: ix.name.clone(),
+            api_key: ix.api_key.clone(),
+            enabled: true,
+            kind: "torznab",
+            search_url: ix.search_url.clone(),
+        })
+        if existed { updated += 1 } else { added += 1 }
+    }
+    if !config.save_providers_to_yaml(cfg) {
+        std.sys.Stdio.eprintln("tork sources: failed to write ${cfg.config_path()}")
+        return 1
+    }
+    println("Imported from ${disc.backend}: ${added} added, ${updated} updated")
+    for ix in disc.indexers {
+        println("  + ${ix.name} (${ix.id})")
+    }
+    0
+}
+
+priv fn run_sources_add_rss(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: tork sources add-rss <name> <url-containing-{query}>")
+        return 2
+    }
+    let name = args[0].trim()
+    let url = args[1].trim()
+    if !url.contains("{query}") {
+        std.sys.Stdio.eprintln("tork sources: RSS search URL must contain {query}")
+        return 2
+    }
+    let id = fetch.slugify_source_id(name)
+    if id.is_empty() || config.is_builtin_source(id) {
+        std.sys.Stdio.eprintln("tork sources: invalid or reserved source name '$name'")
+        return 2
+    }
+    let cfg = config.load_read_only(default_config_dir())
+    cfg.providers.insert(id.clone(), config.ProviderConfig {
+        label: name.clone(),
+        enabled: true,
+        kind: "rss",
+        search_url: url,
+    })
+    if !config.save_providers_to_yaml(cfg) {
+        std.sys.Stdio.eprintln("tork sources: failed to write ${cfg.config_path()}")
+        return 1
+    }
+    println("Added custom RSS source: $name ($id)")
+    0
+}
+
+priv fn run_sources_toggle(args: [str], enable: bool) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork sources ${if enable { "enable" } else { "disable" }} <id>")
+        return 2
+    }
+    let id = core.to_ascii_lower(args[0].trim())
+    let cfg = config.load_read_only(default_config_dir())
+    let cur = match cfg.providers.get_view(id) {
+        .Some(p) => config.ProviderConfig {
+            label: p.label.clone(),
+            api_key: p.api_key.clone(),
+            enabled: enable,
+            kind: p.kind.clone(),
+            mirror: p.mirror.clone(),
+            search_url: p.search_url.clone(),
+        },
+        .None => {
+            if !config.is_builtin_source(id) {
+                std.sys.Stdio.eprintln("tork sources: unknown source '$id'")
+                return 1
+            }
+            config.ProviderConfig { enabled: enable }
+        }
+    }
+    cfg.providers.insert(id.clone(), move cur)
+    if !config.save_providers_to_yaml(cfg) {
+        std.sys.Stdio.eprintln("tork sources: failed to write ${cfg.config_path()}")
+        return 1
+    }
+    println("${if enable { "Enabled" } else { "Disabled" }} source: $id")
+    0
+}
+
+priv fn run_sources_remove(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: tork sources remove <id>")
+        return 2
+    }
+    let id = core.to_ascii_lower(args[0].trim())
+    if config.is_builtin_source(id) {
+        std.sys.Stdio.eprintln("tork sources: built-in source '$id' cannot be removed (use `tork sources disable $id`)")
+        return 2
+    }
+    let cfg = config.load_read_only(default_config_dir())
+    if cfg.providers.remove(id).is_none() {
+        std.sys.Stdio.eprintln("tork sources: custom source '$id' not found")
+        return 1
+    }
+    if !config.save_providers_to_yaml(cfg) {
+        std.sys.Stdio.eprintln("tork sources: failed to write ${cfg.config_path()}")
+        return 1
+    }
+    println("Removed custom source: $id")
+    0
+}
+
+priv fn pad_col(s: str, width: u64) -> str {
+    if s.len() >= width { return "${s} " }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in 0..(width - s.len()) { out.push_byte(' ') }
+    (try out.to_str()).ok() ?? s.clone()
+}

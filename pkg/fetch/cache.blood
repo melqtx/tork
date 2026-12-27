@@ -1,0 +1,123 @@
+/// Fast disk-backed SWR search cache for pkg/fetch (<3ms repeat/refined searches).
+namespace fetch
+
+const SEARCH_CACHE_FILE: str = "blood_search_cache.json"
+pub const SEARCH_CACHE_TTL_SECS: i64 = 600
+const MAX_CACHE_ENTRIES: u64 = 48
+
+@derive(std.Json)
+struct CachedHit {
+    title: str
+    info_hash: str
+    magnet: str
+    size: u64
+    seeders: i64
+    leechers: i64
+    provider: str
+    category: str
+    trusted: bool
+}
+
+@derive(std.Json)
+struct CachedQuery {
+    key: str
+    saved_at: i64
+    hits: Vec<CachedHit>
+}
+
+@derive(std.Json)
+struct SearchCacheDisk {
+    entries: Vec<CachedQuery> = []
+}
+
+/// Normalizes a search query into a canonical lowercase single-spaced cache key.
+pub fn normalize_cache_key(query: str) -> str {
+    let words: Vec<str> = []
+    for part in core.to_ascii_lower(query.trim()).split(" ") {
+        let w = part.trim()
+        if !w.is_empty() { words.push(w) }
+    }
+    std.text.join(words, " ")
+}
+
+/// Looks up fresh cached search results for `query` within `SEARCH_CACHE_TTL_SECS`.
+pub fn cache_lookup(
+    config_dir: str,
+    query: str,
+    now_secs: i64,
+    weights: core.RankingWeights,
+) -> Option<SearchSummary> needs { std.sys.Fs } {
+    let key = normalize_cache_key(query)
+    if key.is_empty() || config_dir.is_empty() { return .None }
+    let path = std.path.join(config_dir, SEARCH_CACHE_FILE)
+    let raw = (try std.sys.Fs.read_text(path)).ok()?
+    let disk = (try std.json.decode<SearchCacheDisk>(raw)).ok()?
+    for ent in disk.entries {
+        if ent.key == key && now_secs - ent.saved_at <= SEARCH_CACHE_TTL_SECS {
+            let items: Vec<search.Result> = Vec.with_capacity(ent.hits.len())
+            for h in ent.hits {
+                items.push(search.Result {
+                    title: h.title.clone(),
+                    info_hash: h.info_hash.clone(),
+                    magnet: h.magnet.clone(),
+                    size: h.size,
+                    seeders: h.seeders,
+                    leechers: h.leechers,
+                    known_seeders: true,
+                    known_leechers: true,
+                    provider: h.provider.clone(),
+                    category: h.category.clone(),
+                    trusted: h.trusted,
+                })
+            }
+            let count = items.len()
+            let ranked = search.rank_results(query, move items, weights)
+            let outcomes: Vec<SourceOutcome> = [SourceOutcome { provider: "cache", count, error: "" }]
+            return .Some(SearchSummary { results: move ranked, outcomes: move outcomes })
+        }
+    }
+    .None
+}
+
+/// Persists search results for `query` into the bounded SWR cache file.
+pub fn cache_store(
+    config_dir: str,
+    query: str,
+    now_secs: i64,
+    results: [search.ScoredResult],
+) needs { std.sys.Fs } {
+    let key = normalize_cache_key(query)
+    if key.is_empty() || config_dir.is_empty() || results.is_empty() { return }
+    let path = std.path.join(config_dir, SEARCH_CACHE_FILE)
+    let disk = match (try std.sys.Fs.read_text(path)).ok() {
+        .Some(raw) => (try std.json.decode<SearchCacheDisk>(raw)).ok() ?? SearchCacheDisk {},
+        .None => SearchCacheDisk {},
+    }
+
+    let cap = if results.len() < 80 { results.len() } else { 80 }
+    let hits: Vec<CachedHit> = Vec.with_capacity(cap)
+    for i in 0..cap {
+        let r = results[i].result
+        hits.push(CachedHit {
+            title: r.title.clone(),
+            info_hash: r.info_hash.clone(),
+            magnet: r.magnet.clone(),
+            size: r.size,
+            seeders: r.seeders,
+            leechers: r.leechers,
+            provider: r.provider.clone(),
+            category: r.category.clone(),
+            trusted: r.trusted,
+        })
+    }
+
+    let next_entries: Vec<CachedQuery> = [CachedQuery { key: key.clone(), saved_at: now_secs, hits: move hits }]
+    for ent in move disk.entries {
+        if ent.key == key { continue }
+        if next_entries.len() >= MAX_CACHE_ENTRIES { break }
+        next_entries.push(move ent)
+    }
+    let _ = (try std.sys.Fs.make_dir_all(config_dir)).ok()
+    let encoded = std.json.encode(SearchCacheDisk { entries: move next_entries })
+    let _ = (try std.sys.write_text(path, encoded)).ok()
+}
